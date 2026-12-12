@@ -26,15 +26,26 @@ def iso_utc(now: dt.datetime | None = None) -> str:
     return (now or dt.datetime.now(dt.timezone.utc)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def proc_stat_fields(path: Path) -> list[bytes]:
+    """Return Linux stat fields starting at field 3 (process state)."""
+    # Field 2 (comm) is parenthesized and may itself contain spaces, closing
+    # parentheses, or bytes that are not valid UTF-8. The fields after it
+    # contain no parentheses, so split at the final closing delimiter.
+    _, separator, tail = path.read_bytes().rpartition(b") ")
+    if not separator:
+        raise ValueError("invalid /proc stat record")
+    return tail.split()
+
+
 def read_proc(pid: int, owned_ports: set[int]):
     # Keep a stable pair even when every /proc read races with process exit.
     cpu = (None, None)
     rss = fd_count = socket_count = None
     sources = {"cpu": None, "rss": None, "fd": None, "socket": None}
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text().split()
+        stat = proc_stat_fields(Path(f"/proc/{pid}/stat"))
         ticks = os.sysconf("SC_CLK_TCK")
-        cpu = (int(stat[13]) / ticks, int(stat[14]) / ticks)
+        cpu = (int(stat[11]) / ticks, int(stat[12]) / ticks)
         sources["cpu"] = "/proc/<pid>/stat"
     except (OSError, ValueError, IndexError):
         pass
@@ -133,7 +144,7 @@ def process_group_members(pgid: int) -> set[int]:
         if not entry.name.isdigit():
             continue
         try:
-            fields = entry.joinpath("stat").read_text().rsplit(")", 1)[1].split()
+            fields = proc_stat_fields(entry.joinpath("stat"))
             if int(fields[2]) == pgid:
                 members.add(int(entry.name))
         except (OSError, ValueError, IndexError):
