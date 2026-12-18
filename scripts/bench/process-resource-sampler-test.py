@@ -19,6 +19,22 @@ assert sources == {"cpu":None,"rss":None,"fd":None,"socket":None}
 
 with tempfile.TemporaryDirectory() as td_raw:
     td=pathlib.Path(td_raw)
+    # CPU fields must not shift when Linux includes a space or a literal
+    # closing bracket in the command name.
+    fixture_stat=td/"stat"
+    fixture_stat.write_bytes(
+        b"4321 (sample ) name \xff) S 1 4321 4321 0 -1 0 0 0 0 0 123 45 0 0\n"
+    )
+    stat=sampler.proc_stat_fields(fixture_stat)
+    assert int(stat[2]) == 4321
+    assert (int(stat[11]), int(stat[12])) == (123,45)
+    fixture_stat.write_bytes(b"truncated")
+    try:
+        sampler.proc_stat_fields(fixture_stat)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("missing comm delimiter was accepted")
     child=td/"known_child.py"
     child.write_text(textwrap.dedent("""\
         import os, socket, sys, time

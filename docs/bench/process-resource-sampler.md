@@ -14,24 +14,25 @@ bounded to 600 seconds, 256 MiB of declared application bytes, 32 unprivileged
 ports, and 64 arguments. Output must be a new absolute path.
 
 The sampler records UTC start/end, monotonic elapsed time, exit/signal/timeout,
-child CPU user/system time (`wait4`), maximum sampled/current RSS combined with
-Linux `ru_maxrss` (KiB), peak sampled FD count, and peak process-owned
-experimental listener/socket count. Socket counting intersects only the direct
-child's socket FDs with caller-supplied ports in `/proc/net`; it emits counts,
-not addresses, peer details, environment, payload, or secrets. TCP counts only
-LISTEN sockets. UDP counts a bound socket on an owned port because Linux UDP has
-no LISTEN state.
+CPU user/system time, maximum RSS (KiB), peak sampled FD count, and peak
+experimental listener/socket count. It samples members of the process group
+it creates; it also includes the direct child's final `wait4` counters and
+`ru_maxrss` when available. Linux process names with spaces or parentheses do
+not change the interpretation of the numeric `/proc/<pid>/stat` fields.
 
-Resource sampling is deliberately limited to the direct child. Cleanup is
-scoped more broadly but still safely: the sampler creates one process group,
-adopts orphaned descendants, and verifies that group is empty after normal,
-signal, and timeout exits. Containers, non-Linux systems, kernel/network wire
-bytes, and host-wide resources are not claimed. Metrics unavailable because `/proc` or a process sample raced with
-exit are JSON `null`, never invented zero. `application_bytes` is caller-owned
-workload metadata, not inferred traffic. Cleanup completion means the direct child was reaped and the sampler-created
-process group was observed empty. `owned_sockets_after_exit=0` is emitted only
-after that direct post-exit observation; it does not certify unrelated processes
-or files.
+Socket counting intersects members' socket FDs with caller-supplied ports in
+`/proc/net`; it emits counts, not addresses, peer details, environment, payload,
+or secrets. TCP counts only LISTEN sockets. UDP counts a bound socket on an
+owned port because Linux UDP has no LISTEN state. This is sampled process-group
+evidence, not host-wide monitoring or measurement of kernel/network wire bytes.
+Unavailable observations remain JSON `null`; `application_bytes` is
+caller-owned workload metadata, not inferred traffic.
+
+On normal, signal, and timeout exits, cleanup requires the direct child to be
+reaped, the process group to be observed empty, and a separate terminal check
+to find no bound sockets on the supplied ports. If that last observation is
+incomplete, `owned_sockets_after_exit` remains `null` and cleanup is not
+certified.
 
 ## Example
 
