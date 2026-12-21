@@ -389,6 +389,113 @@ fn bounded_tcp_multistream_loopback_is_ordered_and_json_evidenced() {
     let _ = fs::remove_file(client_identity);
 }
 
+/// D078: the runtime event history is a fixed 4096-entry ring. The largest
+/// default shape (16 streams × 64 records) emits more events than that, so a
+/// tally that re-counts the retained log would silently truncate. The client
+/// must report the true AckReleased/Resumed totals and expose the drop count.
+#[test]
+fn maximal_multistream_shape_keeps_event_tallies_past_the_ring_cap() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    let (server_identity, server_key) = identity(bin, "ring-server");
+    let (client_identity, client_key) = identity(bin, "ring-client");
+    let shape = [
+        "--streams",
+        "16",
+        "--records",
+        "64",
+        "--bytes",
+        "1",
+        "--session-window",
+        "16",
+        "--stream-window",
+        "1",
+    ];
+    let server = Command::new(bin)
+        .args([
+            "multistream",
+            "--mode",
+            "server",
+            "--addr",
+            &format!("127.0.0.1:{port}"),
+        ])
+        .args(shape)
+        .args(["--identity", server_identity.to_str().unwrap()])
+        .args(["--client-key", &client_key])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = ServerGuard(server);
+    thread::sleep(Duration::from_millis(50));
+    let client = bounded_client_output(
+        Command::new(bin)
+            .args([
+                "multistream",
+                "--mode",
+                "client",
+                "--addr",
+                &format!("127.0.0.1:{port}"),
+            ])
+            .args(shape)
+            .args(["--identity", client_identity.to_str().unwrap()])
+            .args(["--server-key", &server_key]),
+        Duration::from_secs(30),
+    );
+    assert!(
+        client.status.success(),
+        "{}",
+        String::from_utf8_lossy(&client.stderr)
+    );
+    let status = bounded_wait_with_output(&mut server, Duration::from_secs(30));
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let evidence = String::from_utf8(client.stdout).unwrap();
+    assert!(evidence.contains("\"ok\":true"), "{evidence}");
+    assert!(evidence.contains("\"streams\":16"), "{evidence}");
+    assert!(evidence.contains("\"records\":1024"), "{evidence}");
+    fn counter(evidence: &str, name: &str) -> u64 {
+        evidence
+            .split(&format!("\"{name}\":"))
+            .nth(1)
+            .unwrap()
+            .split([',', '}'])
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+    // Every record's positive DeliveryAck emits AckReleased + Resumed.
+    assert_eq!(counter(&evidence, "ack_released"), 1024);
+    assert_eq!(counter(&evidence, "resumed"), 1024);
+    assert!(counter(&evidence, "window_exhausted") > 0);
+    // 1 opened + 16 streams + 1024 queue + 1024×3 ack + window_exhausted
+    // events were emitted, well past the 4096 ring cap.
+    assert!(
+        counter(&evidence, "events_dropped") > 0,
+        "the drop count must be explicit: {evidence}"
+    );
+    // The events string field stays the joined names of what the ring kept.
+    let events = evidence
+        .split("\"events\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(events.split(',').count(), 4096);
+
+    let _ = fs::remove_file(server_identity);
+    let _ = fs::remove_file(client_identity);
+}
+
 #[test]
 fn unauthorized_client_is_rejected_by_allowlist() {
     let bin = env!("CARGO_BIN_EXE_neko-cli");

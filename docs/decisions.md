@@ -1941,5 +1941,95 @@ US→CN 入向多流聚合晨开午关（10-13 10:55 = 199 → 12:45 = 1.47 → 
 
 <!-- D077-end -->
 
+---
 
+## 2026-12-21 — D078：会话保留历史有界化——确认前缀回收、已确认发送额度与事件环形缓冲（P1-1）
 
+**Status: Accepted**
+
+### 问题
+
+生产就绪评审（`docs/reviews/independent-prod-readiness-review-01af251-20261221.md`
+§5 P1-1）实测：socks 长连接（loopback，双向各 32 MiB，1 KiB 记录）下
+`SessionRuntime` 的保留历史随累计字节线性增长，且连接在 2 GiB 处 `TotalLimit`
+失败：
+
+- `received: BTreeMap<(StreamId, u64), Vec<u8>>` 为每条收到的记录保留一份
+  payload 副本，只在会话终止（cancel / close）时清空；
+- `events: Vec<RuntimeEvent>` 每条记录追加 3–4 条事件，无上界（
+  `docs/reviews/dev-i4-bnd-algorithmic-boundedness-20260921.md` 已把它标为
+  D019 / maintainer gate，「no cap chosen」）；
+- `total_bytes` 是生命周期累加器（`queue_send` 与 `receive` 都累加），
+  socks 的 `limits()` 用 D068 测量例外值 2 GiB/连接（`SESSION_TOTAL_BYTES`），
+  `MAX_CONNS = 16`。
+
+设计提案：`docs/research/session-runtime-retention-proposal-20261221.md`
+（选项 A + C2）。管理员 2026-12-21 授权本会话决策并实施本条。
+
+### 决定
+
+默认路径**不改**：不调用新 API 的调用方、`new` / `new_measurement` 构造与校验、
+D068 的 64 MiB / 2 GiB 边界断言全部原样。新增一条显式的回收路径：
+
+1. **`SessionRuntime::release_confirmed_prefix(stream, watermark, now_ms)
+   -> Result<usize, RuntimeError>`**（接收侧确认前缀回收）
+   - 调用方语义：已经向对端发出 DeliveryAck、覆盖到 `watermark` 的接收前缀。
+   - 删除 `received` 中 `offset + len <= watermark` 的条目并返回回收字节数；
+     回收的字节数从 `total_bytes` 扣除。
+   - 记录 `released_receive[stream]` 为**连续回收前缀的末端**（实际被删条目的
+     最大 `offset + len`，不是请求的 `watermark`；跨 watermark 的条目保留并继续
+     精确比对）：该前缀内后来到达的重复记录仍按幂等重复接受（`DuplicateDedup`
+     事件、`Ok(())`），不返回 `Protocol`。代价：已回收前缀不再保存 payload，
+     **同 offset 不同内容的冲突在该前缀内不可检出**；未回收前缀的精确冲突检测
+     不变。
+   - `watermark > next_receive` → `Protocol`；不回退；重复调用幂等（返回 0）。
+2. **`SessionRuntime::release_confirmed_send(stream, now_ms) -> Result<usize, RuntimeError>`**
+   （发送侧已确认额度回收）
+   - 把 `confirmed` 水位相对上次回收的增量从 `total_bytes` 扣除，幂等。
+   - `delivery_ack` 本身语义不变（D068 断言原样）。
+3. **事件环形缓冲**：`events` 改为固定容量 `EVENT_HISTORY_CAP = 4096` 的环形
+   缓冲（满时丢最旧条目），`next_event` 序号继续单调递增，新增
+   `events_dropped()` 计数；`events()` / `observable_events()` 接口不变。
+   所有把 `events().count()` 当游标的调用点改按 `seq` 判定（`periodic`、
+   `multistream` 客户端计数、`process_runner` / `reliable_udp_runtime` 测试）；
+   `multistream` 客户端 JSON 追加 `events_dropped` 字段。
+4. **socks 显式启用回收**：
+   - `read_inbound`：发出 DeliveryAck 并 `pop_receive` 之后调用
+     `release_confirmed_prefix(STREAM, inbound.offset + inbound.data.len(), now)`；
+     已回收前缀的幂等重复（`DuplicateDedup`）重发 ack 后继续读下一帧，不调
+     `pop_receive`；
+   - `release()`：`delivery_ack` 成功后调用 `release_confirmed_send(STREAM, now)`。
+   此后 `SESSION_TOTAL_BYTES`（2 GiB）是「未回收字节总闸」而不是「连接寿命上限」。
+
+### 证据
+
+- 实现提交：`c3018cc`（两个回收 API + `receive` 已回收前缀幂等重复 + 事件环形 +
+  socks 接线 + 5 个单测）、`3000024`（审查跟进：multistream 客户端事件计数改 seq
+  游标增量并在 JSON 追加 `events_dropped`、`release_confirmed_prefix` 水位改为
+  实际删除前缀末端、socks `read_inbound` 对 `DuplicateDedup` 重发 ack 后继续读
+  下一帧、`debug_assert` 不变量）；随后一个 docs 提交回填本条证据并补多流重复
+  断言。
+- **门禁**：feimo 上 `3000024` 的 `scripts/check.sh` rc=0（52 suite，872 passed，
+  0 failed；含 fmt / clippy `-D warnings` / 策略脚本）。
+- **正控实测**（`3000024` release 二进制，loopback `socks-server`/`socks-client`，
+  `NEKO_MEASUREMENT=1`，1 KiB 记录，双向各 2 GiB / 合计 4096 MiB）：
+  - 200.65 s 完成（20.41 MiB/s 合计）；t≈101 s 时合计 2047.09 MiB **越过 2 GiB
+    总闸**，无 `TotalLimit`、无报错；
+  - VmRSS 每 5 s 采样（797 个传输中采样点）斜率 **srv 0.0 KB/MiB、cli 0.0
+    KB/MiB**：srv 3148 → 3356（101 s）→ 3460 KB（末次），cli 3192 → 3420 →
+    3528 KB；fd 恒 10（收尾 4）；
+  - `pump_summary`（两端 `elapsed_ms=200526`）：`records_admitted=2098746
+    records_retired=2098746 max_in_flight=6 app_up_bytes=app_down_bytes=2147483648
+    half_close_events=2 backpressure_events=1444070`。
+- **负控**（main `53f9f6e` 同 harness，双向各 256 MiB / 合计 512 MiB，1 s 采样）：
+  RSS 随总流量线性增长（srv 589.9 / cli 589.1 KB per MiB：127 MiB 时 82 MB，
+  257 MiB 时 163 MB，498 MiB 时 315 MB），会话终止后回落 ~3.6 MB——复现评审
+  §5 P1-1 的现象。
+- **独立审查**（reviewer）：APPROVED，无 blocker；第一轮 1 P1（multistream 计数
+  截断）+ 2 P2（跨界 watermark、socks 重复路径）在 `3000024` 闭环，复审通过。
+- **独立验证**（艾尔黛拉）：门禁 rc=0、正控/负控实测如上述、文档一致性抽查通过。
+
+### 回滚
+
+删去两个回收 API、`released_receive` / `released_send` 状态与事件环形即可回到
+2026-12-21 前的行为；默认路径不经过这些代码。

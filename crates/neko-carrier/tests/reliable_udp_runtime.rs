@@ -249,7 +249,9 @@ impl<'a> ReliableUdpPeer<'a> {
                     // identity is suppressed by Session semantics; conflicting
                     // bytes for the same identity are a fail-closed error that
                     // is recorded here rather than swallowed with `let _`.
-                    let before = self.session_rt.events().count();
+                    // D078: the event history is a ring, so the cursor is the
+                    // monotonic seq, not the event count.
+                    let before_seq = self.session_rt.events().last().map(|e| e.seq);
                     match self.session_rt.receive(
                         neko_session::InboundRecord {
                             stream: record.stream,
@@ -259,10 +261,10 @@ impl<'a> ReliableUdpPeer<'a> {
                         now_us,
                     ) {
                         Ok(()) => {
-                            let duplicate =
-                                self.session_rt.events().skip(before).any(|e| {
-                                    e.kind == neko_session::RuntimeEventKind::DuplicateDedup
-                                });
+                            let duplicate = self.session_rt.events().any(|e| {
+                                Some(e.seq) > before_seq
+                                    && e.kind == neko_session::RuntimeEventKind::DuplicateDedup
+                            });
                             if duplicate {
                                 self.session_duplicates += 1;
                             } else {

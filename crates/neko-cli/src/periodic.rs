@@ -470,7 +470,7 @@ pub(super) fn server(args: &[String]) {
                 if session != SESSION || record.stream != STREAM || record.data.len() != cfg.bytes {
                     fail("periodic record outside contract");
                 }
-                let before = runtime.events().count();
+                let before_seq = runtime.events().last().map(|e| e.seq);
                 runtime
                     .receive(
                         InboundRecord {
@@ -484,11 +484,12 @@ pub(super) fn server(args: &[String]) {
                 let _ = runtime
                     .pop_receive(start.elapsed().as_millis() as u64)
                     .unwrap();
-                if runtime
-                    .events()
-                    .skip(before)
-                    .any(|e| matches!(e.kind, neko_session::RuntimeEventKind::DuplicateDedup))
-                {
+                // D078: the event history is a ring, so the cursor is the
+                // monotonic seq, not the event count.
+                if runtime.events().any(|e| {
+                    Some(e.seq) > before_seq
+                        && matches!(e.kind, neko_session::RuntimeEventKind::DuplicateDedup)
+                }) {
                     duplicates += 1;
                 }
                 let ack = ProcessMessage::DeliveryAck {
