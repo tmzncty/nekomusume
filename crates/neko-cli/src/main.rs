@@ -1096,6 +1096,14 @@ fn server(args: &[String]) {
 pub(crate) const PERIODIC_BYTES_MAX: usize =
     neko_crypto::MAX_UNRELIABLE_DATAGRAM - neko_session::PROCESS_DATA_HEADER_LEN;
 const _: () = assert!(PERIODIC_BYTES_MAX == 1170);
+fn bind_udp_for_peer(target: SocketAddr) -> UdpSocket {
+    let local = match target.ip() {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+    };
+    UdpSocket::bind(local).unwrap_or_else(|_| fail("UDP socket family unavailable"))
+}
+
 fn client(args: &[String]) {
     measurement::emit_marker();
     let (t, _p, max, d) = common(args);
@@ -1155,11 +1163,7 @@ fn client(args: &[String]) {
             .unwrap_or_else(|_| fail("data admission denied"));
         Some((s, session))
     } else {
-        let local = match target.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let u = UdpSocket::bind(local).unwrap_or_else(|_| fail("UDP socket family unavailable"));
+        let u = bind_udp_for_peer(target);
         // #1 fix: every wait on this socket is bounded by the session
         // deadline with a 100ms poll granularity (the established pattern
         // elsewhere in this file), so a lost response surfaces the
@@ -3223,6 +3227,93 @@ fn failover_server(args: &[String]) {
     diag.timeout(args);
     fail("failover timeout")
 }
+
+struct ResumeConnection {
+    tcp: TcpStream,
+    session: neko_crypto::SecureSession,
+    connect_started: Instant,
+    connected: Instant,
+    negotiated: Instant,
+    authenticated: Instant,
+}
+
+// Both cold and warm paths use the remaining experiment budget. A peer
+// accepting TCP without finishing negotiation must never park the client.
+fn connect_resume(
+    target: SocketAddr,
+    deadline: Instant,
+    id: &LocalIdentity,
+    server_key: &[u8],
+) -> Result<ResumeConnection, &'static str> {
+    let connect_started = Instant::now();
+    let remaining = deadline
+        .checked_duration_since(connect_started)
+        .ok_or("TCP resume deadline elapsed")?;
+    let mut tcp =
+        TcpStream::connect_timeout(&target, remaining).map_err(|_| "TCP resume connect failed")?;
+    let connected = Instant::now();
+    let mut negotiation = VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS)
+        .map_err(|_| "TCP negotiation setup failed")?;
+    let hello = negotiation.client_hello().map_err(|_| "TCP hello failed")?;
+    let mut exchange = |request: &[u8], limit| {
+        bound_stream_to_deadline(&tcp, deadline, None)
+            .map_err(|_| "TCP resume deadline elapsed")?;
+        write_frame(&mut tcp, request).map_err(|_| "TCP resume send failed")?;
+        let mut reader = framed::FramedReader::new(limit);
+        // Recompute the socket timeout on each partial read.
+        match reader.read_until(&mut DeadlineReader(&mut tcp, deadline), deadline) {
+            Ok(framed::FrameRead::Complete(response)) => Ok(response),
+            Ok(framed::FrameRead::Deadline) => Err("TCP resume deadline elapsed"),
+            _ => Err("TCP resume frame failed"),
+        }
+    };
+    let selection = exchange(&hello, MAX_NEGOTIATION_FRAME)?;
+    negotiation
+        .client_accept_response(&selection)
+        .map_err(|_| "TCP negotiation rejected")?;
+    let negotiated = Instant::now();
+    let binding = negotiation
+        .authenticated_binding()
+        .map_err(|_| "TCP negotiation binding failed")?;
+    let mut hs = InitiatorHandshake::with_resume_negotiation_binding(
+        id,
+        server_key,
+        b"failover",
+        DOMAIN,
+        &failover_binding(7001, 1, 10_000),
+        binding.as_bytes(),
+    )
+    .map_err(|_| "TCP resume setup failed")?;
+    let first = hs
+        .first_message()
+        .map_err(|_| "TCP resume handshake failed")?;
+    let response = exchange(&first, 1024)?;
+    let session = hs
+        .finish(&response, context(2))
+        .map_err(|_| "TCP resume authentication failed")?;
+    let authenticated = Instant::now();
+    negotiation
+        .admit_data()
+        .map_err(|_| "TCP resume admission failed")?;
+    Ok(ResumeConnection {
+        tcp,
+        session,
+        connect_started,
+        connected,
+        negotiated,
+        authenticated,
+    })
+}
+
+struct DeadlineReader<'a>(&'a mut TcpStream, Instant);
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        bound_stream_to_deadline(self.0, self.1, None)?;
+        self.0.read(buf)
+    }
+}
+
 fn failover_client(args: &[String]) {
     measurement::emit_marker();
     let experiment_origin = Instant::now();
@@ -3267,9 +3358,16 @@ fn failover_client(args: &[String]) {
     if first_data_delay_ms > 2000 {
         fail("first data delay outside 0-2000 ms")
     }
-    let target = format!("{addr}:{up}")
-        .parse::<SocketAddr>()
+    // Keep the bracketed IPv6 syntax accepted by the old socket parser.
+    // A bare IPv6 literal is also valid here because the ports are separate.
+    let target = addr
+        .parse::<IpAddr>()
+        .map(|ip| SocketAddr::new(ip, up))
+        .or_else(|_| format!("{addr}:{up}").parse::<SocketAddr>())
         .unwrap_or_else(|_| fail("bad UDP target"));
+    let mut tcp_target = target;
+    tcp_target.set_port(tp);
+    let experiment_deadline = experiment_origin + Duration::from_secs(secs);
     let sk = peer_public_key(&parse(args, "--server-key", None));
     let id = load_or_generate(&PathBuf::from(parse(
         args,
@@ -3279,7 +3377,7 @@ fn failover_client(args: &[String]) {
     let mut negotiation =
         VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS).unwrap();
     let negotiation_hello = negotiation.client_hello().unwrap();
-    let u = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let u = bind_udp_for_peer(target);
     diag.event(args, "socket_bind");
     u.set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
@@ -3896,34 +3994,15 @@ fn failover_client(args: &[String]) {
     let mut warm_session = None;
     let mut warm_timing = None;
     if automatic_health_failover && !cold_health_failover {
-        let connect_started = Instant::now();
-        let mut tcp = TcpStream::connect_timeout(
-            &format!("{addr}:{tp}").parse().unwrap(),
-            Duration::from_secs(secs),
-        )
-        .unwrap();
-        let connected = Instant::now();
-        let mut negotiation2 =
-            VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS).unwrap();
-        write_frame(&mut tcp, &negotiation2.client_hello().unwrap()).unwrap();
-        let response2 = read_frame(&mut tcp, MAX_NEGOTIATION_FRAME).unwrap();
-        negotiation2.client_accept_response(&response2).unwrap();
-        let negotiated = Instant::now();
-        let binding2 = negotiation2.authenticated_binding().unwrap();
-        let mut hs2 = InitiatorHandshake::with_resume_negotiation_binding(
-            &id,
-            &sk,
-            b"failover",
-            DOMAIN,
-            &failover_binding(7001, 1, 10_000),
-            binding2.as_bytes(),
-        )
-        .unwrap();
-        write_frame(&mut tcp, &hs2.first_message().unwrap()).unwrap();
-        let response = read_frame(&mut tcp, 1024).unwrap();
-        let mut session = hs2.finish(&response, context(2)).unwrap();
-        let authenticated = Instant::now();
-        negotiation2.admit_data().unwrap();
+        let ResumeConnection {
+            mut tcp,
+            mut session,
+            connect_started,
+            connected,
+            negotiated,
+            authenticated,
+        } = connect_resume(tcp_target, experiment_deadline, &id, &sk)
+            .unwrap_or_else(|reason| fail(reason));
         let resume_validated = Instant::now();
         manager
             .prepare_warm_candidate(PathId(2), PathGeneration(1), 7001, 1)
@@ -3972,7 +4051,9 @@ fn failover_client(args: &[String]) {
                 Some(READINESS_PROBE_TIMEOUT),
             )
             .unwrap_or_else(|_| fail("readiness request deadline elapsed"));
-            write_frame(&mut tcp, &encrypted).unwrap();
+            bound_stream_to_deadline(&tcp, experiment_deadline, None)
+                .unwrap_or_else(|_| fail("TCP replay deadline elapsed"));
+            write_frame(&mut tcp, &encrypted).unwrap_or_else(|_| fail("TCP replay send failed"));
             bound_stream_to_deadline(
                 &tcp,
                 readiness_sequence_deadline,
@@ -4222,35 +4303,17 @@ fn failover_client(args: &[String]) {
             true,
         )
     } else {
-        let mut negotiation2 =
-            VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS).unwrap();
-        let hello2 = negotiation2.client_hello().unwrap();
-        let connect_started = Instant::now();
-        let mut tcp = TcpStream::connect_timeout(
-            &format!("{addr}:{tp}").parse().unwrap(),
-            Duration::from_secs(secs),
-        )
-        .unwrap();
-        let connected = Instant::now();
-        write_frame(&mut tcp, &hello2).unwrap();
-        let response2 = read_frame(&mut tcp, MAX_NEGOTIATION_FRAME).unwrap();
-        negotiation2.client_accept_response(&response2).unwrap();
-        let negotiated = Instant::now();
-        let binding2 = negotiation2.authenticated_binding().unwrap();
-        let mut hs2 = InitiatorHandshake::with_resume_negotiation_binding(
-            &id,
-            &sk,
-            b"failover",
-            DOMAIN,
-            &failover_binding(7001, 1, 10_000),
-            binding2.as_bytes(),
-        )
-        .unwrap();
-        write_frame(&mut tcp, &hs2.first_message().unwrap()).unwrap();
-        let resp = read_frame(&mut tcp, 1024).unwrap();
-        let mut session = hs2.finish(&resp, context(2)).unwrap();
-        let authenticated = Instant::now();
-        let readiness_sequence_deadline = Instant::now() + READINESS_SEQUENCE_TIMEOUT;
+        let ResumeConnection {
+            mut tcp,
+            mut session,
+            connect_started,
+            connected,
+            negotiated,
+            authenticated,
+        } = connect_resume(tcp_target, experiment_deadline, &id, &sk)
+            .unwrap_or_else(|reason| fail(reason));
+        let readiness_sequence_deadline =
+            (Instant::now() + READINESS_SEQUENCE_TIMEOUT).min(experiment_deadline);
         for challenge_id in 1..=READINESS_PROBES {
             let request = ProcessMessage::ReadinessRequest {
                 session: SessionId(7001),
@@ -4375,7 +4438,9 @@ fn failover_client(args: &[String]) {
         let encrypted = ts.seal(&logical).unwrap();
         let resumed_sent = Instant::now();
         first_resumed_data_at.get_or_insert(resumed_sent);
-        write_frame(&mut tcp, &encrypted).unwrap();
+        bound_stream_to_deadline(&tcp, experiment_deadline, None)
+            .unwrap_or_else(|_| fail("TCP replay deadline elapsed"));
+        write_frame(&mut tcp, &encrypted).unwrap_or_else(|_| fail("TCP replay send failed"));
         let ack = read_frame(&mut tcp, PROCESS_FRAME_MAX)
             .unwrap_or_else(|_| fail("TCP delivery acknowledgement timeout"));
         let plain = ts
@@ -6834,6 +6899,19 @@ fn main() {
 #[cfg(test)]
 mod cli_regression_tests {
     use super::*;
+    #[test]
+    fn silent_standby_exhausts_resume_budget_without_admission() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let client = LocalIdentity::generate().unwrap();
+        let server = LocalIdentity::generate().unwrap();
+        // Keep the listener alive but never send a negotiation response.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let result = connect_resume(target, deadline, &client, server.public_key());
+        assert!(matches!(result, Err("TCP resume deadline elapsed")));
+        assert!(Instant::now() >= deadline);
+    }
+
     #[test]
     fn admit_retransmit_uses_encoded_wire_bytes_not_plaintext() {
         // H-R9-050: the admission gate must be driven by the exact encoded

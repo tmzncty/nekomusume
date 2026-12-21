@@ -6404,6 +6404,134 @@ fn reliable_udp_post_return_future_ack_is_rejected() {
     assert!(dack_pos < settled_pos, "{client_log}");
     assert!(pack_pos < settled_pos, "{client_log}");
 }
+// A loopback relay drops the actual fourth client datagram after forwarding
+// selection, handshake and the first acknowledged record. Neither endpoint
+// uses an application fault flag. TCP connects directly to the same server.
+#[test]
+fn warm_failover_survives_datagram_loss_on_both_ip_families() {
+    let _lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    for host in ["127.0.0.1", "::1"] {
+        let sp = tmp("loss-server");
+        let cp = tmp("loss-client");
+        let sk = key(bin, &sp);
+        let ck = key(bin, &cp);
+        let (udp, tcp) = failover_port_leases();
+        let relay = (40080..=40100)
+            .filter(|p| *p != udp.port() && *p != tcp.port())
+            .find_map(|p| UdpSocket::bind((host, p)).ok())
+            .expect("loopback relay port");
+        let relay_port = relay.local_addr().unwrap().port();
+        let upstream = std::net::SocketAddr::new(host.parse().unwrap(), udp.port());
+        let standby = std::net::SocketAddr::new(upstream.ip(), tcp.port());
+        udp.release();
+        tcp.release();
+        let common = [
+            "--tcp-port",
+            &standby.port().to_string(),
+            "--count",
+            "3",
+            "--bytes",
+            "16",
+            "--duration",
+            "10",
+            "--diagnostic",
+            "--experiment-id",
+            "dual-stack-loss",
+        ];
+        let server = ready_failover_server(
+            Command::new(bin)
+                .args([
+                    "failover-server",
+                    "--udp-port",
+                    &upstream.port().to_string(),
+                    "--udp-bind",
+                    &upstream.to_string(),
+                    "--tcp-bind",
+                    &standby.to_string(),
+                    "--client-key",
+                    &ck,
+                    "--identity",
+                    sp.to_str().unwrap(),
+                ])
+                .args(common)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let loss = thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            let mut client = None;
+            relay
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            for _ in 0..3 {
+                let (n, from) = relay.recv_from(&mut buf).unwrap();
+                assert_eq!(*client.get_or_insert(from), from);
+                relay.send_to(&buf[..n], upstream).unwrap();
+                let (n, from) = relay.recv_from(&mut buf).unwrap();
+                assert_eq!(from, upstream);
+                relay.send_to(&buf[..n], client.unwrap()).unwrap();
+            }
+            let (n, from) = relay.recv_from(&mut buf).unwrap();
+            assert_eq!(Some(from), client);
+            assert!(n > 0);
+            // Hold the port until completion so lack of replies, never
+            // ICMP port-unreachable, drives the health timeout.
+            relay
+        });
+        let out = bounded_client_output(
+            Command::new(bin)
+                .args([
+                    "failover-client",
+                    "--addr",
+                    host,
+                    "--udp-port",
+                    &relay_port.to_string(),
+                    "--server-key",
+                    &sk,
+                    "--identity",
+                    cp.to_str().unwrap(),
+                    "--automatic-health-failover",
+                ])
+                .args(common),
+            Duration::from_secs(13),
+        );
+        let (status, log) = finish_server(server);
+        fs::remove_file(sp).unwrap();
+        fs::remove_file(cp).unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{host}: {stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        drop(loss.join().unwrap());
+        assert!(status.success(), "{log}");
+        assert!(
+            stdout.contains("tcp_warm session=7001 generation=1 readiness=3 application_data=0"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("udp_health_failed session=7001 generation=1 threshold=3"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(r#""udp_confirmed_records":1,"udp_confirmed_bytes":16,"uncertain_records":2,"uncertain_bytes":32,"replayed_records":2,"replayed_bytes":32,"confirmed_records":3,"confirmed_bytes":48"#), "{stdout}");
+        assert_eq!(
+            log.matches(r#""event":"udp_delivery_ack_sent""#).count(),
+            1,
+            "{log}"
+        );
+        assert_eq!(
+            log.matches(r#""event":"tcp_delivery_ack_sent""#).count(),
+            2,
+            "{log}"
+        );
+        assert!(log.contains(&format!("failover_server_ok session=7001 records=3 application_bytes_total=48 bytes_hex={} ", "78".repeat(48))), "{log}");
+    }
+}
+
 #[test]
 fn executable_loopback_warm_tcp_precedes_udp_failure_and_data() {
     let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
