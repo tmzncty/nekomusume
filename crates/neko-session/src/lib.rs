@@ -4482,8 +4482,21 @@ mod runtime_contract_boundary_tests {
         assert!(r.received.contains_key(&(StreamId(2), 0)));
         assert!(!r.released_receive.contains_key(&StreamId(2)));
 
-        // Stream 2's exact duplicate and conflict detection are untouched.
+        // Stream 1's released prefix still accepts its exact replay; stream 2
+        // keeps full exact comparison (exact duplicate accepted, conflict
+        // rejected) and is untouched by stream 1's release.
         assert_eq!(r.receive(rec(0, b"abcd"), 3), Ok(()));
+        assert_eq!(
+            r.receive(
+                InboundRecord {
+                    stream: StreamId(2),
+                    offset: 0,
+                    data: b"wxyz".to_vec(),
+                },
+                3,
+            ),
+            Ok(())
+        );
         assert_eq!(
             r.receive(
                 InboundRecord {

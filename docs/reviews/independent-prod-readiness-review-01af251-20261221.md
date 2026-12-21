@@ -340,8 +340,15 @@ bash scripts/release/smoke-package.sh dist/*.tar.gz
   `cold_health_failover_after_preprogress_expiry_recovers_by_fresh_handshake`
   —— 不带修复时失败于 `TCP resume frame failed`，带修复通过。本地门禁在
   `064ff6f` 上 `scripts/check.sh` rc=0（52 suite，862 passed，0 failed）。
-- **P1-1 设计提案**：`docs/research/session-runtime-retention-proposal-20261221.md`
-  （未改代码；等 maintainer 对 D019 / `events` 上界的决策）。
+- **P1-1 已修**（`c3018cc`、`3000024`；决策 D078）：`SessionRuntime` 新增
+  `release_confirmed_prefix` / `release_confirmed_send`（确认前缀与已确认发送
+  额度回收，从 `total_bytes` 扣除），`events` 改 4096 条环形缓冲 +
+  `events_dropped()`；socks 在 ack 后显式回收。`3000024` 上 feimo
+  `scripts/check.sh` rc=0（52 suite，872 passed，0 failed）；socks 双向各 2 GiB
+  （合计 4096 MiB）loopback 实测 200.65 s 完成、越过 2 GiB 无 `TotalLimit`、
+  RSS 全程持平（~3.4 MB，斜率 0.0 KB/MiB）；main `53f9f6e` 负控复现线性增长
+  （~590 KB/MiB）。设计提案
+  `docs/research/session-runtime-retention-proposal-20261221.md` 已标记已采纳。
 - **P2-1 已修**（`a5f04f8`）：`impair-proxy` 新增 `--upstream-bind HOST:PORT`，
   UDP 上游 socket 与 NAT rebind 共用同一地址；默认仍是与 upstream 同地址族的
   loopback（IPv4 行为不变）。feimo 上 impair-proxy 单元 26 + e2e 18 全过；
