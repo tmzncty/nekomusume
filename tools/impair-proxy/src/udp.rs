@@ -37,13 +37,20 @@ impl SharedQueue {
 struct UpstreamSock {
     genctr: AtomicU64,
     sock: Mutex<UdpSocket>,
+    /// Bind address reused by the NAT-rebind path so a rebind keeps the
+    /// configured (possibly non-loopback) source address.
+    bind_addr: SocketAddr,
 }
 
 impl UpstreamSock {
-    fn new(addr_family_bind: &str) -> std::io::Result<Arc<Self>> {
-        let s = UdpSocket::bind(addr_family_bind)?;
+    fn new(bind_addr: SocketAddr) -> std::io::Result<Arc<Self>> {
+        let s = UdpSocket::bind(bind_addr)?;
         s.set_read_timeout(Some(Duration::from_millis(50)))?;
-        Ok(Arc::new(UpstreamSock { genctr: AtomicU64::new(0), sock: Mutex::new(s) }))
+        Ok(Arc::new(UpstreamSock {
+            genctr: AtomicU64::new(0),
+            sock: Mutex::new(s),
+            bind_addr,
+        }))
     }
 }
 
@@ -63,7 +70,16 @@ pub fn run_udp(cfg: &Config) -> Result<StatsDoc, String> {
         .map_err(|e| format!("set_read_timeout: {e}"))?;
     let local = frontend.local_addr().map_err(|e| e.to_string())?;
 
-    let up = UpstreamSock::new("127.0.0.1:0").map_err(|e| format!("bind upstream sock: {e}"))?;
+    // Default stays loopback of the upstream address family (unchanged IPv4
+    // behavior); --upstream-bind lets a two-host relay bind a routable address.
+    let upstream_bind = cfg.upstream_bind.unwrap_or_else(|| {
+        if upstream.is_ipv4() {
+            SocketAddr::from(([127, 0, 0, 1], 0))
+        } else {
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0))
+        }
+    });
+    let up = UpstreamSock::new(upstream_bind).map_err(|e| format!("bind upstream sock: {e}"))?;
 
     let start = Arc::new(Instant::now());
     let stop = Arc::new(AtomicBool::new(false));
@@ -340,7 +356,7 @@ fn send_batch(
     }
     let do_rebind = nat_every_ms > 0 && now >= *next_rebind_ms;
     if do_rebind {
-        match UdpSocket::bind("127.0.0.1:0").and_then(|s| {
+        match UdpSocket::bind(up.bind_addr).and_then(|s| {
             s.set_read_timeout(Some(Duration::from_millis(50)))?;
             Ok(s)
         }) {

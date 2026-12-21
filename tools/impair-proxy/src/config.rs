@@ -119,6 +119,10 @@ pub struct Config {
     pub mode: Mode,
     pub bind: Option<SocketAddr>,
     pub upstream: Option<SocketAddr>,
+    /// UDP outbound socket bind address; None = loopback of the upstream family.
+    /// `--upstream-bind` exists so a lossy in-path relay can be placed between
+    /// two hosts, not only on loopback.
+    pub upstream_bind: Option<SocketAddr>,
     pub seed: u64,
     pub stats_file: Option<String>,
     pub port_file: Option<String>,
@@ -137,6 +141,7 @@ impl Default for Config {
             mode: Mode::Udp,
             bind: None,
             upstream: None,
+            upstream_bind: None,
             seed: 1,
             stats_file: None,
             port_file: None,
@@ -249,6 +254,9 @@ pub fn parse_config(argv: &[String]) -> Result<Config, String> {
     }
     if let Some(v) = args.scalars.get("upstream") {
         cfg.upstream = Some(parse_addr("--upstream", v)?);
+    }
+    if let Some(v) = args.scalars.get("upstream-bind") {
+        cfg.upstream_bind = Some(parse_addr("--upstream-bind", v)?);
     }
     if let Some(v) = args.scalars.get("seed") {
         cfg.seed = parse_u64("--seed", v)?;
@@ -406,6 +414,9 @@ pub fn describe(cfg: &Config) -> String {
     if let Some(u) = cfg.upstream {
         s.push_str(&format!(" upstream={u}"));
     }
+    if let Some(b) = cfg.upstream_bind {
+        s.push_str(&format!(" upstream_bind={b}"));
+    }
     for (name, d) in [("c2s", &cfg.c2s), ("s2c", &cfg.s2c)] {
         if !d.impaired() {
             continue;
@@ -457,3 +468,31 @@ pub fn describe(cfg: &Config) -> String {
 /// Default poll interval for the send pumps: 1 ms resolution is plenty for
 /// impairment semantics and keeps idle CPU near zero.
 pub const PUMP_INTERVAL: Duration = Duration::from_millis(1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn upstream_bind_is_optional_and_parsed_when_present() {
+        let d = parse_config(&argv(&["--mode", "udp", "--upstream", "127.0.0.1:9001"])).unwrap();
+        assert_eq!(d.upstream_bind, None);
+        let c = parse_config(&argv(&[
+            "--mode",
+            "udp",
+            "--bind",
+            "0.0.0.0:9000",
+            "--upstream",
+            "127.0.0.1:9001",
+            "--upstream-bind",
+            "0.0.0.0:0",
+        ]))
+        .unwrap();
+        assert_eq!(c.upstream_bind, Some("0.0.0.0:0".parse().unwrap()));
+        assert!(describe(&c).contains("upstream_bind=0.0.0.0:0"));
+    }
+}

@@ -1,7 +1,9 @@
 # impair-proxy
 
-用户态 loopback UDP/TCP 损伤代理 — 不需要 sudo、不碰 tc/netns/iptables，用
-于在 127.0.0.1 上测试协议在网络损伤下的极限行为。为零依赖独立 Rust
+用户态 UDP/TCP 损伤代理 — 不需要 sudo、不碰 tc/netns/iptables，默认在
+127.0.0.1 上测试协议在网络损伤下的极限行为；需要两主机在路有损转发时，
+用 `--upstream-bind HOST:PORT` 指定可路由的 UDP 源地址即可（默认仍是
+upstream 地址族对应的 loopback，行为不变）。为零依赖独立 Rust
 crate（不加入 nekomusume workspace members）。
 
 ## 为什么是 Rust（而不是 Python3 标准库）
@@ -51,6 +53,19 @@ cargo build --release
 
 SIGINT/SIGTERM → flush 队列、写 stats、exit 0。`--duration-ms N` 到时
 自动退出。`--help` 看全部参数。
+
+### 跨主机（非 loopback）在路损伤
+
+`--bind` 控制前端监听地址，`--upstream-bind` 控制 UDP 上游 socket 的源地址
+（NAT rebind 也沿用同一地址）。两者都留空时保持 loopback 默认行为：
+
+```bash
+# 主机 A（客户端侧）：监听 0.0.0.0:9000，向上游 主机B:9001 转发并注入 10% 丢包
+./target/release/impair-proxy --mode udp     --bind 0.0.0.0:9000 --upstream <hostB>:9001 --upstream-bind 0.0.0.0:0     --c2s-loss 0.10 --s2c-loss 0.10
+# 客户端指向 hostA:9000；hostB:9001 是真 neko 服务端
+```
+
+仍属研究/实验工具：不做访问控制，不要暴露到公网第三方可探测的地址。
 
 ## 损伤类型与参数
 

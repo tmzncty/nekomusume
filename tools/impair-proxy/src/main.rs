@@ -102,6 +102,8 @@ GLOBAL
   --mode udp|tcp             transport (default udp)
   --bind HOST:PORT           frontend listen address (default 127.0.0.1:0)
   --upstream HOST:PORT       where to forward
+  --upstream-bind HOST:PORT   UDP outbound socket bind address
+                             (default: loopback of the upstream family)
   --seed N                   deterministic seed (default 1)
   --stats-file PATH          JSON stats output (default impair-stats.json)
   --port-file PATH           write actual bound port here at startup
