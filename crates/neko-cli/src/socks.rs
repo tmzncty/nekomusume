@@ -13,10 +13,8 @@
 //! `0x00` data · `0x01` half-close (FIN) · `0x02` CONNECT request
 //! (`[ip bytes][be port]`) · `0x03` CONNECT reply (`[code]`).
 //!
-//! Pumping is stop-and-wait per record and per direction: one record in
-//! flight each way, so the per-connection footprint is two chunk-sized
-//! records plus acks — inside the D072 64 KiB budget by construction (the
-//! declared runtime queue byte ceiling is itself 64 KiB).
+//! D075 pipelines up to six records per direction. Both application FINs
+//! and retirement of the local FIN are required for a clean pump exit.
 //!
 //! Transient socket conditions (`WouldBlock`, `Interrupted`) are retried,
 //! and the neko read side tolerates `IDLE_CAP` of silence before declaring
@@ -52,9 +50,9 @@ const STREAM: StreamId = StreamId(1);
 /// D072: global concurrent SOCKS connections (multistream MAX_STREAMS=16
 /// precedent). The 17th concurrent connection is refused, never queued.
 const MAX_CONNS: usize = 16;
-/// Per-record application payload chunk. Stop-and-wait keeps exactly one of
-/// these in flight per direction.
+/// D075 bounds include the FIN record.
 const PUMP_CHUNK: usize = 1024;
+const PUMP_WINDOW: usize = 6;
 /// D071 decision 3: SOCKS5 parser input cap (greeting ≤ 257 B, CONNECT
 /// ≤ 262 B; 512 B is ample headroom).
 const SOCKS_CAP: usize = 512;
@@ -142,28 +140,22 @@ fn frame_write(s: &mut TcpStream, b: &[u8]) -> Result<(), String> {
 }
 
 fn frame_read(s: &mut TcpStream) -> Result<Vec<u8>, String> {
-    let mut len = [0_u8; 4];
-    read_exact(s, &mut len)?;
-    let n = u32::from_be_bytes(len) as usize;
-    if n > MAX_FRAME {
-        return Err("frame exceeds bound".into());
+    frame_read_until(s, Instant::now() + EXCHANGE_DEADLINE)
+}
+
+fn frame_read_until(s: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, String> {
+    use crate::framed::{FrameRead, FramedReader};
+    match FramedReader::new(MAX_FRAME).read_until(s, deadline) {
+        Ok(FrameRead::Complete(frame)) => Ok(frame),
+        Ok(FrameRead::Deadline) => Err("frame deadline elapsed".into()),
+        Ok(FrameRead::CleanEof) => Err("connection closed".into()),
+        Ok(FrameRead::Truncated) => Err("truncated frame".into()),
+        Err(e) => Err(e.to_string()),
     }
-    let mut buf = vec![0_u8; n];
-    read_exact(s, &mut buf)?;
-    Ok(buf)
 }
 
 fn read_exact(s: &mut TcpStream, buf: &mut [u8]) -> Result<(), String> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match s.read(&mut buf[filled..]) {
-            Ok(0) => return Err("connection closed".into()),
-            Ok(n) => filled += n,
-            Err(e) if is_transient(&e) => continue,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Ok(())
+    s.read_exact(buf).map_err(|e| e.to_string())
 }
 
 fn is_transient(e: &std::io::Error) -> bool {
@@ -500,8 +492,12 @@ enum Inbound {
 /// Read one sealed frame from `reader` (a private clone of the neko socket),
 /// then process it against the shared session/runtime: receive + ack inbound
 /// records, surface acks, never block while holding the lock.
-fn read_inbound(reader: &mut TcpStream, shared: &Arc<Mutex<Shared>>) -> Result<Inbound, String> {
-    let wire = frame_read(reader)?;
+fn read_inbound(
+    reader: &mut TcpStream,
+    shared: &Arc<Mutex<Shared>>,
+    deadline: Instant,
+) -> Result<Inbound, String> {
+    let wire = frame_read_until(reader, deadline)?;
     let mut g = shared.lock().unwrap();
     let plain = g
         .session
@@ -558,7 +554,12 @@ fn read_inbound(reader: &mut TcpStream, shared: &Arc<Mutex<Shared>>) -> Result<I
                 fin,
             })
         }
-        ProcessMessage::DeliveryAck { offset, len, .. } => Ok(Inbound::Ack { offset, len }),
+        ProcessMessage::DeliveryAck {
+            session: SESSION,
+            stream: STREAM,
+            offset,
+            len,
+        } => Ok(Inbound::Ack { offset, len }),
         _ => Err("unexpected process message".into()),
     }
 }
@@ -577,6 +578,7 @@ struct AckGate {
 struct AckState {
     acked: Vec<(u64, usize)>,
     dead: bool,
+    peer_fin: bool,
 }
 
 impl AckGate {
@@ -587,9 +589,18 @@ impl AckGate {
         })
     }
 
-    fn notify_ack(&self, offset: u64, len: usize) {
+    fn notify_ack(&self, offset: u64, len: usize) -> bool {
         let mut st = self.state.lock().unwrap();
+        if st.acked.len() >= PUMP_WINDOW {
+            return false;
+        }
         st.acked.push((offset, len));
+        self.signal.notify_all();
+        true
+    }
+
+    fn mark_peer_fin(&self) {
+        self.state.lock().unwrap().peer_fin = true;
         self.signal.notify_all();
     }
 
@@ -599,10 +610,6 @@ impl AckGate {
         self.signal.notify_all();
     }
 
-    /// D075: wait until `n` acks have arrived (any identities), returning
-    /// them for ledger release. The old per-record exact-match wait is the
-    /// stop-and-wait shape the pipeline replaces; acks arrive in order on
-    /// this carrier, so counting is the retirement signal.
     /// Non-blocking drain of every pending ack.
     fn try_drain(&self) -> Vec<(u64, usize)> {
         let mut st = self.state.lock().unwrap();
@@ -630,15 +637,12 @@ impl AckGate {
         Some(std::mem::take(&mut st.acked))
     }
 
-    fn park_until_dead(&self) {
-        let mut st = self.state.lock().unwrap();
-        while !st.dead {
-            let (guard, _) = self
-                .signal
-                .wait_timeout(st, Duration::from_secs(60))
-                .unwrap();
-            st = guard;
-        }
+    fn wait_for_peer_fin(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        self.signal
+            .wait_while(state, |s| !s.dead && !s.peer_fin)
+            .unwrap()
+            .peer_fin
     }
 }
 
@@ -708,6 +712,7 @@ fn pump(
     reader
         .set_read_timeout(Some(EXCHANGE_DEADLINE))
         .map_err(|e| e.to_string())?;
+    let control = reader.try_clone().map_err(|e| e.to_string())?;
     let mut local_down = local.try_clone().map_err(|e| e.to_string())?;
     let mut local_up = local;
 
@@ -721,18 +726,22 @@ fn pump(
     // Downloader: neko → local. Owns the reader clone; never holds the
     // shared lock across a blocking read.
     let down = thread::spawn(move || {
-        let mut last_activity = Instant::now();
+        let mut peer_fin = false;
         let result = loop {
-            match read_inbound(&mut reader, &shared) {
+            match read_inbound(&mut reader, &shared, Instant::now() + IDLE_CAP) {
                 Ok(Inbound::Payload { data, fin }) => {
-                    last_activity = Instant::now();
+                    if peer_fin {
+                        break Err("data after peer FIN".into());
+                    }
                     if fin {
+                        peer_fin = true;
                         counters_down
                             .half_close_events
                             .fetch_add(1, Ordering::Relaxed);
                         // Propagate the remote half-close; the local side
                         // may still send (half-close never kills the pump).
                         let _ = local_down.shutdown(Shutdown::Write);
+                        gate.mark_peer_fin();
                     } else if data.len() > 1 {
                         // data[0] is TAG_DATA; the payload follows.
                         counters_down
@@ -744,20 +753,12 @@ fn pump(
                     }
                 }
                 Ok(Inbound::Ack { offset, len }) => {
-                    last_activity = Instant::now();
-                    gate.notify_ack(offset, len);
-                }
-                Err(e) => {
-                    if e == "connection closed" {
-                        break Ok(());
+                    if !gate.notify_ack(offset, len) {
+                        break Err("ack queue exceeded pump window".into());
                     }
-                    // Timeouts surface as WouldBlock-shaped read errors from
-                    // frame_read; only the idle cap decides death.
-                    if last_activity.elapsed() < IDLE_CAP {
-                        continue;
-                    }
-                    break Err(e);
                 }
+                Err(e) if peer_fin && e == "connection closed" => break Ok(()),
+                Err(e) => break Err(e),
             }
         };
         gate.mark_dead();
@@ -770,7 +771,6 @@ fn pump(
     // their acks arrive (acks arrive in order on this carrier). Budget
     // W=6 keeps the shared ledger within the declared max_queue_records=8
     // (6 send + 1 transient recv + margin) without touching any ceiling.
-    const W: usize = 6;
     let mut buf = [0_u8; PUMP_CHUNK];
     let mut inflight: VecDeque<(u64, usize)> = VecDeque::new();
     let mut fin_sent = false;
@@ -795,12 +795,14 @@ fn pump(
         if fin_sent && inflight.is_empty() {
             // Local EOF delivered and acknowledged. The reverse direction
             // may still be streaming: park until it resolves.
-            gate_up.park_until_dead();
-            break Ok(());
+            break gate_up
+                .wait_for_peer_fin()
+                .then_some(())
+                .ok_or_else(|| "missing peer FIN".to_string());
         }
         // Fill the window.
         let mut fill_err: Option<String> = None;
-        'fill: while !fin_sent && inflight.len() < W {
+        'fill: while !fin_sent && inflight.len() < PUMP_WINDOW {
             let chunk = match local_up.read(&mut buf) {
                 Ok(0) => vec![TAG_FIN],
                 Ok(n) => {
@@ -841,7 +843,7 @@ fn pump(
         if let Some(e) = fill_err {
             break Err(e);
         }
-        if inflight.len() >= W {
+        if inflight.len() >= PUMP_WINDOW {
             counters.backpressure_events.fetch_add(1, Ordering::Relaxed);
         }
         // Park for the next ack batch (or death) with a deadline. An idle
@@ -880,9 +882,16 @@ fn pump(
             }
         }
     };
-    let _ = up;
+    // Wake a downloader blocked on the next frame. The peer FIN has
+    // already been acknowledged on the success path. Never wait for a
+    // transport EOF from a peer waiting for ours.
+    let _ = control.shutdown(Shutdown::Both);
+    if up.is_err() {
+        let _ = local_up.shutdown(Shutdown::Both);
+    }
+    let downloaded = down.join().map_err(|_| "downloader panicked".to_string())?;
     counters.emit(pump_started.elapsed());
-    down.join().map_err(|_| "downloader panicked".to_string())?
+    up.and(downloaded)
 }
 
 // ------------------------------------------------------------- entrypoints
@@ -1012,8 +1021,9 @@ fn serve_connection(
         .map_err(|e| e.to_string())?;
 
     // CONNECT request: [TAG_CONNECT][ip][be port]. Ack it, then decide.
+    let deadline = Instant::now() + EXCHANGE_DEADLINE;
     let target = loop {
-        match read_inbound(&mut reader, &shared)? {
+        match read_inbound(&mut reader, &shared, deadline)? {
             Inbound::Payload { data, fin: false } => {
                 if data.len() < 1 + 4 + 2 || data[0] != TAG_CONNECT {
                     return Err("malformed connect request".into());
@@ -1087,7 +1097,7 @@ fn wait_ack_local(shared: &Arc<Mutex<Shared>>, offset: u64, len: usize) -> Resul
         if Instant::now() >= deadline {
             return Err("ack deadline elapsed".into());
         }
-        match read_inbound(&mut reader, shared)? {
+        match read_inbound(&mut reader, shared, deadline)? {
             Inbound::Ack { offset: a, len: l } if a == offset && l == len => {
                 let mut g = shared.lock().unwrap();
                 return g.release(offset, len);
@@ -1203,8 +1213,11 @@ fn client_connection(
     };
 
     // 3. One neko session per SOCKS connection (D071 form).
-    let mut neko = TcpStream::connect(server_addr).map_err(|e| format!("connect: {e}"))?;
+    let mut neko = TcpStream::connect_timeout(&server_addr, DIAL_TIMEOUT)
+        .map_err(|e| format!("connect: {e}"))?;
     crate::bulk::apply_f1_nodelay(&neko);
+    neko.set_read_timeout(Some(EXCHANGE_DEADLINE))
+        .map_err(|e| e.to_string())?;
     let session = client_handshake(&mut neko, id, server_key)?;
     let runtime =
         // D068 exception constructor: the 2 GiB total ceiling is legal only
@@ -1244,9 +1257,10 @@ fn client_connection(
     reader
         .set_read_timeout(Some(EXCHANGE_DEADLINE))
         .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + EXCHANGE_DEADLINE;
     let mut request_acked = false;
     let reply = loop {
-        match read_inbound(&mut reader, &shared)? {
+        match read_inbound(&mut reader, &shared, deadline)? {
             Inbound::Ack { offset: a, len: l } if a == offset && l == len => {
                 let mut g = shared.lock().unwrap();
                 g.release(offset, len)?;
@@ -1404,6 +1418,19 @@ mod tests {
             !permits(&set, internal),
             "internal must never pass, even listed"
         );
+    }
+
+    #[test]
+    fn window_budget_fits_declared_ceilings() {
+        let limits = limits();
+        assert!(PUMP_WINDOW + 2 <= limits.max_queue_records);
+        assert!((PUMP_CHUNK + 1) * PUMP_WINDOW + limits.max_record_bytes <= limits.max_queue_bytes);
+        let gate = AckGate::new();
+        for n in 0..PUMP_WINDOW {
+            assert!(gate.notify_ack(n as u64, 1));
+        }
+        assert!(!gate.notify_ack(PUMP_WINDOW as u64, 1));
+        assert_eq!(gate.try_drain().len(), PUMP_WINDOW);
     }
 
     #[test]

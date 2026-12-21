@@ -10,11 +10,11 @@
 //! (PR 1). Acceptance mapping:
 //! - CONNECT behavior unchanged .... covered by `connect_reply_is_relayed`
 //! - bidirectional transfer ........ `throughput_loopback_bidirectional`
-//! - half-close both directions ..... `upload_half_close_keeps_download_alive`
-//! - resource ceilings bounded ..... `window_budget_fits_declared_ceilings`
+//! - upload half-close         ..... `upload_half_close_keeps_download_alive`
+//! - resource ceilings bounded ..... socks unit test `window_budget_fits_declared_ceilings`
 //! - malformed pre-auth input ....... inherited from socks_d071 tests
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -82,7 +82,7 @@ fn lease_client_port() -> u16 {
 
 struct Spawned {
     child: Child,
-    stdout: std::process::ChildStdout,
+    stdout: std::sync::mpsc::Receiver<String>,
     _log: PathBuf,
 }
 
@@ -106,9 +106,17 @@ fn spawn_named(args: &[&str], log_name: &str) -> Spawned {
         .spawn()
         .expect("spawn neko-cli");
     let stdout = child.stdout.take().expect("stdout pipe");
+    let (tx, lines) = std::sync::mpsc::sync_channel(8);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     Spawned {
         child,
-        stdout,
+        stdout: lines,
         _log: log,
     }
 }
@@ -116,32 +124,18 @@ fn spawn_named(args: &[&str], log_name: &str) -> Spawned {
 /// Consume the startup banner line (JSON) from the piped stdout. The
 /// banner IS the readiness signal — no probe connection is spent.
 fn wait_banner(s: &mut Spawned, needle: &str, deadline: Duration) {
-    let start = Instant::now();
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    while start.elapsed() < deadline {
-        match s.stdout.read(&mut byte) {
-            Ok(0) => panic!(
-                "process exited before banner (needle {needle}); log: {}",
-                std::fs::read_to_string(&s._log).unwrap_or_default()
-            ),
-            Ok(_) => {
-                buf.push(byte[0]);
-                if byte[0] == b'\n' {
-                    let line = String::from_utf8_lossy(&buf);
-                    if line.contains(needle) {
-                        return;
-                    }
-                    if line.contains("neko:") || line.contains("panicked") {
-                        panic!("startup refused: {line}");
-                    }
-                    buf.clear();
-                }
-            }
-            Err(e) => panic!("banner read: {e}"),
+    let end = Instant::now() + deadline;
+    while let Some(remaining) = end.checked_duration_since(Instant::now()) {
+        match s.stdout.recv_timeout(remaining) {
+            Ok(line) if line.contains(needle) => return,
+            Ok(_) => continue,
+            Err(_) => break,
         }
     }
-    panic!("banner never carried {needle}");
+    panic!(
+        "missing {needle}: {}",
+        std::fs::read_to_string(&s._log).unwrap_or_default()
+    );
 }
 
 /// Plain TCP echo target: echoes everything, closes on EOF.
@@ -205,6 +199,9 @@ fn spawn_eof_then_send(post_eof: usize) -> u16 {
 
 /// SOCKS5 handshake + CONNECT against the local client entry.
 fn socks_connect(client: &mut TcpStream, target: (&str, u16)) {
+    let timeout = Some(Duration::from_secs(10));
+    client.set_read_timeout(timeout).unwrap();
+    client.set_write_timeout(timeout).unwrap();
     client.write_all(&[5, 1, 0]).expect("greeting send");
     let mut m = [0u8; 2];
     client.read_exact(&mut m).expect("greeting reply");
@@ -243,11 +240,19 @@ fn verify(target: &[u8], prefix: &str, got: &[u8]) {
     }
 }
 
-fn start_stack(allow: &str) -> (Spawned, Spawned, u16, PathBuf, PathBuf) {
-    let srv_id = tmp("srv.id");
-    let cli_id = tmp("cli.id");
-    let srv_pub = keygen(&srv_id);
-    let cli_pub = keygen(&cli_id);
+struct Identity(PathBuf);
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn start_stack(allow: &str) -> (Spawned, Spawned, u16, Identity, Identity) {
+    let srv_id = Identity(tmp("srv.id"));
+    let cli_id = Identity(tmp("cli.id"));
+    let srv_pub = keygen(&srv_id.0);
+    let cli_pub = keygen(&cli_id.0);
     let server_port = lease_port();
     let client_port = lease_client_port();
     let mut server = spawn_named(
@@ -256,7 +261,7 @@ fn start_stack(allow: &str) -> (Spawned, Spawned, u16, PathBuf, PathBuf) {
             "--port",
             &server_port.to_string(),
             "--identity",
-            srv_id.to_str().unwrap(),
+            srv_id.0.to_str().unwrap(),
             "--client-key",
             &cli_pub,
             "--allow",
@@ -275,7 +280,7 @@ fn start_stack(allow: &str) -> (Spawned, Spawned, u16, PathBuf, PathBuf) {
             "--server-key",
             &srv_pub,
             "--identity",
-            cli_id.to_str().unwrap(),
+            cli_id.0.to_str().unwrap(),
         ],
         "cli.log",
     );
@@ -284,7 +289,7 @@ fn start_stack(allow: &str) -> (Spawned, Spawned, u16, PathBuf, PathBuf) {
 }
 
 /// Acceptance 3: bidirectional transfer through the full stack, plus the
-/// A/B measurement line. 4 MiB up + 4 MiB echoed down.
+/// A/B measurement line. 512 KiB in each direction.
 #[test]
 fn throughput_loopback_bidirectional() {
     let (echo_port, echo_served) = spawn_echo();
@@ -305,17 +310,10 @@ fn throughput_loopback_bidirectional() {
         // Reader first so the echo never blocks on our write window.
         let mut reader = sock.try_clone().expect("clone reader");
         let reader = std::thread::spawn(move || {
-            let mut filled = 0usize;
-            while filled < down_len(&down) {
-                let n = reader.read(&mut down[filled..]).expect("download read");
-                filled += n;
-            }
+            reader.read_exact(&mut down).expect("incomplete echo");
             down
         });
-        let mut sent = 0usize;
-        while sent < data.len() {
-            sent += sock.write(&data[sent..]).expect("upload write");
-        }
+        sock.write_all(&data).expect("upload write");
         sock.shutdown(std::net::Shutdown::Write)
             .expect("upload half-close");
         let down = reader.join().expect("reader join");
@@ -332,17 +330,14 @@ fn throughput_loopback_bidirectional() {
     );
 }
 
-fn down_len(v: &[u8]) -> usize {
-    v.len()
-}
-
 /// Acceptance 4: uploader half-close must not tear down the download
 /// direction; the target pushes 256 KiB strictly after seeing our EOF.
 #[test]
 fn upload_half_close_keeps_download_alive() {
     const POST_EOF: usize = 256 << 10;
     let target_port = spawn_eof_then_send(POST_EOF);
-    let (_server, _client, client_port, _s, _c) = start_stack(&format!("198.18.0.1:{target_port}"));
+    let (mut server, mut client, client_port, _s, _c) =
+        start_stack(&format!("198.18.0.1:{target_port}"));
 
     let mut sock = TcpStream::connect(("127.0.0.1", client_port)).expect("connect client entry");
     socks_connect(&mut sock, ("198.18.0.1", target_port));
@@ -352,16 +347,14 @@ fn upload_half_close_keeps_download_alive() {
     sock.shutdown(std::net::Shutdown::Write)
         .expect("upload half-close");
 
-    let mut got = Vec::with_capacity(POST_EOF);
-    let mut buf = [0u8; 16384];
-    loop {
-        match sock.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => got.extend_from_slice(&buf[..n]),
-            Err(e) => panic!("download after half-close died: {e}"),
-        }
+    let mut got = vec![0; POST_EOF];
+    sock.read_exact(&mut got)
+        .expect("download after half-close");
+    assert_eq!(sock.read(&mut [0]).unwrap(), 0, "expected download EOF");
+    // Both processes must finish the pump without waiting for peer teardown.
+    for endpoint in [&mut server, &mut client] {
+        wait_banner(endpoint, "pump_summary", Duration::from_secs(5));
     }
-    assert_eq!(got.len(), POST_EOF, "download bytes after our EOF");
     // Byte pattern is 0xA5 filler from the target — semantic checks are
     // the length above and that none of it was corrupted mid-stream.
     assert!(got.iter().all(|b| *b == 0xA5), "post-eof payload corrupted");
