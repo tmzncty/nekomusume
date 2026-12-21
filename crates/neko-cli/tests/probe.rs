@@ -7333,16 +7333,27 @@ fn cold_health_failover_after_preprogress_expiry_recovers_by_fresh_handshake() {
         "{client_log}"
     );
     let rejected = client_log.find("tcp_resume_rejected").unwrap();
-    let fresh_auth = client_log[rejected..]
-        .find("carrier_event name=udp_authenticated session=7001 generation=0")
+    let fresh = client_log[rejected..]
+        .find(r#""event":"fresh_handshake_started""#)
         .map(|offset| rejected + offset)
         .unwrap_or_else(|| panic!("no fresh handshake after rejection: {client_log}"));
-    let recovery = client_log[fresh_auth..]
-        .find(r#""event":"fresh_handshake_recovery""#)
+    let fresh_auth = client_log[fresh..]
+        .find(r#""event":"udp_fresh_authenticated""#)
+        .map(|offset| fresh + offset)
+        .unwrap();
+    let recovered_ack = client_log[fresh_auth..]
+        .find(r#""event":"fresh_handshake_delivery_ack_validated""#)
         .map(|offset| fresh_auth + offset)
         .unwrap();
+    let recovery = client_log[recovered_ack..]
+        .find(r#""event":"fresh_handshake_recovery""#)
+        .map(|offset| recovered_ack + offset)
+        .unwrap();
     assert!(
-        rejected < fresh_auth && fresh_auth < recovery,
+        rejected < fresh
+            && fresh < fresh_auth
+            && fresh_auth < recovered_ack
+            && recovered_ack < recovery,
         "fresh handshake must sit between rejection and recovery: {client_log}"
     );
     // One UDP-owned record was re-confirmed by the recovery; the two
