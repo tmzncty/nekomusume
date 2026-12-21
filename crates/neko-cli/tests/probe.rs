@@ -7231,6 +7231,162 @@ fn expired_preprogress_udp_session_is_retired_before_delivery_and_fresh_handshak
     );
 }
 
+/// P1-2 client fallback: a server that retired its pre-progress UDP session
+/// (pre-auth admission expiry) answers no TCP resume at all. The client must
+/// not fail hard; it re-handshakes over UDP, re-delivers the UDP-owned record
+/// the Session ledger had not confirmed, and then resumes against the guard
+/// that fresh handshake created.
+#[test]
+fn cold_health_failover_after_preprogress_expiry_recovers_by_fresh_handshake() {
+    let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    let sp = tmp("expiry-resume-server");
+    let cp = tmp("expiry-resume-client");
+    let sk = key(bin, &sp);
+    let ck = key(bin, &cp);
+    let (udp_lease, tcp_lease) = failover_port_leases();
+    let udp = udp_lease.port();
+    let tcp = tcp_lease.port();
+    udp_lease.release();
+    tcp_lease.release();
+    let server = Command::new(bin)
+        .args([
+            "failover-server",
+            "--udp-port",
+            &udp.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--identity",
+            sp.to_str().unwrap(),
+            "--client-key",
+            &ck,
+            "--count",
+            "3",
+            "--bytes",
+            "16",
+            "--duration",
+            "14",
+            "--udp-bind",
+            &format!("127.0.0.1:{udp}"),
+            "--tcp-bind",
+            &format!("127.0.0.1:{tcp}"),
+            "--diagnostic",
+            "--experiment-id",
+            "expiry-resume-server",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let server = ready_failover_server(server);
+    // The 1500 ms first-Data delay outlives the server's 1000 ms pre-auth idle
+    // timeout, so no authenticated Data ever reaches the retired session. The
+    // cold resume then starts after the 2 s application wait plus the three
+    // 1 s health windows — long after the expiry that retired the guard.
+    let out = bounded_client_output(
+        Command::new(bin).args([
+            "failover-client",
+            "--addr",
+            "127.0.0.1",
+            "--udp-port",
+            &udp.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--server-key",
+            &sk,
+            "--identity",
+            cp.to_str().unwrap(),
+            "--count",
+            "3",
+            "--bytes",
+            "16",
+            "--duration",
+            "2",
+            "--test-first-data-delay-ms",
+            "1500",
+            "--automatic-health-failover",
+            "--cold-health-failover",
+            "--diagnostic",
+            "--experiment-id",
+            "expiry-resume-client",
+        ]),
+        Duration::from_secs(16),
+    );
+    let (server_status, server_log) = finish_server(server);
+    let _ = fs::remove_file(sp);
+    let _ = fs::remove_file(cp);
+    let client_log = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "stdout={client_log} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(server_status.success(), "server stdout={server_log}");
+    assert!(
+        server_log.contains("udp_preprogress_expired"),
+        "{server_log}"
+    );
+    // The expired session's guard is gone: the first resume was rejected and
+    // the recovery re-authenticated before the resume that actually attached.
+    assert!(
+        client_log.contains(r#""role":"client","event":"tcp_resume_rejected""#),
+        "{client_log}"
+    );
+    let rejected = client_log.find("tcp_resume_rejected").unwrap();
+    let fresh_auth = client_log[rejected..]
+        .find("carrier_event name=udp_authenticated session=7001 generation=0")
+        .map(|offset| rejected + offset)
+        .unwrap_or_else(|| panic!("no fresh handshake after rejection: {client_log}"));
+    let recovery = client_log[fresh_auth..]
+        .find(r#""event":"fresh_handshake_recovery""#)
+        .map(|offset| fresh_auth + offset)
+        .unwrap();
+    assert!(
+        rejected < fresh_auth && fresh_auth < recovery,
+        "fresh handshake must sit between rejection and recovery: {client_log}"
+    );
+    // One UDP-owned record was re-confirmed by the recovery; the two
+    // uncertain records still rode the TCP replay (not double-counted).
+    assert!(
+        client_log.contains(concat!(
+            r#""event":"failover_accounting","seq":3,"#,
+            r#""udp_confirmed_records":1,"udp_confirmed_bytes":16,"uncertain_records":2,"uncertain_bytes":32,"#,
+            r#""replayed_records":2,"replayed_bytes":32,"confirmed_records":3,"confirmed_bytes":48,"#,
+            r#""duplicate_records":0,"duplicate_bytes":0,"lost_records":0,"lost_bytes":0,"#,
+            r#""conflicting_records":0,"conflicting_bytes":0 }"#
+        )),
+        "{client_log}"
+    );
+    assert!(
+        client_log.contains(
+            "failover_client_ok session=7001 count=3 application_bytes_total=48 failover_mode=automatic_health_failure controlled_udp_stop=false"
+        ),
+        "{client_log}"
+    );
+    let expiry = server_log.find("udp_preprogress_expired").unwrap();
+    let second_auth = server_log[expiry..]
+        .find("carrier_event name=udp_authenticated")
+        .map(|offset| expiry + offset)
+        .unwrap();
+    let resume = server_log[expiry..]
+        .find("tcp_resume_validated")
+        .map(|offset| expiry + offset)
+        .unwrap();
+    assert!(
+        expiry < second_auth && second_auth < resume,
+        "the resume must attach to the fresh handshake's guard: {server_log}"
+    );
+    assert!(
+        server_log.contains(concat!(
+            "failover_server_ok session=7001 records=3 application_bytes_total=48 ",
+            "bytes_hex=",
+            "787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878",
+            " failover_mode=controlled_udp_stop"
+        )),
+        "{server_log}"
+    );
+}
+
 #[test]
 fn first_udp_noise_response_loss_replays_without_resetting_session_state() {
     let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());

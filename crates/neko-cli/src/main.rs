@@ -3311,6 +3311,229 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
+/// A server whose pre-progress pre-auth admission expired retires the UDP
+/// secure session together with its ResumeGuard (`udp_preprogress_expired`),
+/// so a later TCP resume gets no answer at all. The pinned contract is that
+/// only a fresh handshake re-establishes a resumable session, so a rejected
+/// resume recovers here instead of ending the operation: re-negotiate and
+/// re-authenticate over UDP inside a bounded budget, re-deliver the
+/// UDP-owned records the Session ledger has not confirmed, and hand control
+/// back so the caller can resume against the guard that handshake created.
+/// Returns how many records this recovery confirmed, or a typed reason.
+#[allow(clippy::too_many_arguments)]
+fn fresh_udp_handshake_recovery(
+    args: &[String],
+    socket: &UdpSocket,
+    target: SocketAddr,
+    id: &LocalIdentity,
+    server_key: &[u8],
+    delivery: &mut SessionRuntime,
+    failover: &mut FailoverController,
+    records: &[OutboundRecord],
+    udp_owned: usize,
+    count: usize,
+    budget: Duration,
+) -> Result<usize, &'static str> {
+    let deadline = Instant::now() + budget;
+    let exchange = |request: &[u8], limit: usize| -> Result<Vec<u8>, &'static str> {
+        let mut buf = [0u8; 65536];
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("fresh handshake deadline elapsed");
+            }
+            socket
+                .send_to(request, target)
+                .map_err(|_| "fresh handshake send failed")?;
+            socket
+                .set_read_timeout(Some((deadline - now).min(Duration::from_millis(100))))
+                .map_err(|_| "fresh handshake receive failed")?;
+            match socket.recv_from(&mut buf) {
+                Ok((n, peer)) if peer == target && n <= limit => return Ok(buf[..n].to_vec()),
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(_) => return Err("fresh handshake receive failed"),
+            }
+        }
+    };
+    let mut negotiation = VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS)
+        .map_err(|_| "fresh negotiation setup failed")?;
+    let hello = negotiation
+        .client_hello()
+        .map_err(|_| "fresh negotiation hello failed")?;
+    emit_diagnostic(args, "client", "fresh_handshake_started", 0, "");
+    let selection = exchange(&hello, MAX_NEGOTIATION_FRAME)?;
+    negotiation
+        .client_accept_response(&selection)
+        .map_err(|_| "fresh negotiation rejected")?;
+    let binding = negotiation
+        .authenticated_binding()
+        .map_err(|_| "fresh negotiation binding failed")?;
+    let mut hs = InitiatorHandshake::new_with_prologue_binding(
+        id,
+        server_key,
+        b"failover",
+        DOMAIN,
+        binding.as_bytes(),
+    )
+    .map_err(|_| "fresh handshake setup failed")?;
+    let first = hs
+        .first_message()
+        .map_err(|_| "fresh handshake first message failed")?;
+    let response = exchange(&first, 1024)?;
+    let mut us = hs
+        .finish(&response, context(1))
+        .map_err(|_| "fresh handshake authentication failed")?;
+    emit_diagnostic(args, "client", "udp_fresh_authenticated", 0, "");
+    let watermark = delivery.confirmed_watermark(StreamId(1));
+    let pending: Vec<OutboundRecord> = records
+        .iter()
+        .take(udp_owned)
+        .filter(|record| record.offset >= watermark)
+        .cloned()
+        .collect();
+    let mut recovered = 0usize;
+    for record in &pending {
+        let logical = ProcessMessage::Data {
+            session: SessionId(7001),
+            record: record.clone(),
+        }
+        .encode()
+        .map_err(|_| "fresh recovery encode failed")?;
+        let encrypted = us
+            .seal_unreliable(&logical)
+            .map_err(|_| "fresh recovery seal failed")?;
+        socket
+            .send_to(&encrypted, target)
+            .map_err(|_| "fresh recovery send failed")?;
+        emit_diagnostic(
+            args,
+            "client",
+            "fresh_handshake_record_sent",
+            recovered,
+            &format!(
+                ",\"stream\":{},\"offset\":{},\"len\":{}",
+                record.stream.0,
+                record.offset,
+                record.data.len()
+            ),
+        );
+        let mut outstanding = vec![record.clone()];
+        let mut malformed = 0usize;
+        let mut confirmed_acks = std::collections::BTreeSet::new();
+        let mut ignored = |_reason: &'static str| {};
+        let ack = recv_udp_delivery_ack(
+            socket,
+            target,
+            &mut us,
+            &mut outstanding,
+            &selection,
+            &response,
+            deadline,
+            &mut ignored,
+            None,
+            &mut malformed,
+            Instant::now(),
+            &mut confirmed_acks,
+        )?;
+        let UdpAcknowledgement::Session { record, .. } = ack else {
+            return Err("fresh recovery unexpected acknowledgement");
+        };
+        delivery
+            .delivery_ack(
+                record.stream,
+                record.offset,
+                record.data.len(),
+                count as u64 + 6,
+            )
+            .map_err(|_| "fresh recovery delivery ack rejected")?;
+        // The replay set must not also carry a record UDP has now confirmed.
+        match failover.confirm(DataId(record.offset)) {
+            Ok(()) | Err(neko_carrier::FailoverError::NotFound) => {}
+            Err(_) => return Err("fresh recovery could not retire the replayed record"),
+        }
+        recovered += 1;
+        emit_diagnostic(
+            args,
+            "client",
+            "fresh_handshake_delivery_ack_validated",
+            recovered,
+            &format!(
+                ",\"stream\":{},\"offset\":{},\"len\":{}",
+                record.stream.0,
+                record.offset,
+                record.data.len()
+            ),
+        );
+    }
+    if recovered != pending.len() {
+        return Err("fresh recovery incomplete");
+    }
+    Ok(recovered)
+}
+
+/// Resume over TCP, or recover from a rejected resume with a fresh handshake
+/// and then resume against the guard that handshake created.
+#[allow(clippy::too_many_arguments)]
+fn resume_or_fresh_handshake(
+    args: &[String],
+    tcp_target: SocketAddr,
+    target: SocketAddr,
+    socket: &UdpSocket,
+    phase_budget: Duration,
+    id: &LocalIdentity,
+    server_key: &[u8],
+    delivery: &mut SessionRuntime,
+    failover: &mut FailoverController,
+    records: &[OutboundRecord],
+    udp_owned: usize,
+    count: usize,
+    logical_confirmations: &mut u64,
+) -> ResumeConnection {
+    let reason = match connect_resume(tcp_target, Instant::now() + phase_budget, id, server_key) {
+        Ok(connection) => return connection,
+        Err(reason) => reason,
+    };
+    emit_diagnostic(
+        args,
+        "client",
+        "tcp_resume_rejected",
+        0,
+        &format!(",\"reason\":\"{reason}\""),
+    );
+    match fresh_udp_handshake_recovery(
+        args,
+        socket,
+        target,
+        id,
+        server_key,
+        delivery,
+        failover,
+        records,
+        udp_owned,
+        count,
+        phase_budget,
+    ) {
+        Ok(recovered) => {
+            *logical_confirmations += recovered as u64;
+            emit_diagnostic(
+                args,
+                "client",
+                "fresh_handshake_recovery",
+                0,
+                &format!(",\"recovered_records\":{recovered}"),
+            );
+        }
+        Err(recovery) => fail(&format!(
+            "TCP resume failed ({reason}); fresh handshake recovery failed: {recovery}"
+        )),
+    }
+    connect_resume(tcp_target, Instant::now() + phase_budget, id, server_key)
+        .unwrap_or_else(|again| fail(&format!("TCP resume failed after fresh handshake: {again}")))
+}
+
 fn failover_client(args: &[String]) {
     measurement::emit_marker();
     let experiment_origin = Instant::now();
@@ -4008,8 +4231,21 @@ fn failover_client(args: &[String]) {
             connected,
             negotiated,
             authenticated,
-        } = connect_resume(tcp_target, Instant::now() + phase_budget, &id, &sk)
-            .unwrap_or_else(|reason| fail(reason));
+        } = resume_or_fresh_handshake(
+            args,
+            tcp_target,
+            target,
+            &u,
+            phase_budget,
+            &id,
+            &sk,
+            &mut delivery,
+            &mut failover,
+            &records,
+            uncertain_start,
+            count,
+            &mut logical_confirmations,
+        );
         let resume_validated = Instant::now();
         manager
             .prepare_warm_candidate(PathId(2), PathGeneration(1), 7001, 1)
@@ -4315,8 +4551,21 @@ fn failover_client(args: &[String]) {
             connected,
             negotiated,
             authenticated,
-        } = connect_resume(tcp_target, Instant::now() + phase_budget, &id, &sk)
-            .unwrap_or_else(|reason| fail(reason));
+        } = resume_or_fresh_handshake(
+            args,
+            tcp_target,
+            target,
+            &u,
+            phase_budget,
+            &id,
+            &sk,
+            &mut delivery,
+            &mut failover,
+            &records,
+            uncertain_start,
+            count,
+            &mut logical_confirmations,
+        );
         let readiness_sequence_deadline =
             (Instant::now() + READINESS_SEQUENCE_TIMEOUT).min(connect_started + phase_budget);
         for challenge_id in 1..=READINESS_PROBES {
