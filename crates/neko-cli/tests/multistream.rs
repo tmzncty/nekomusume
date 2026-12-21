@@ -801,7 +801,18 @@ fn executable_rejects_unsupported_only_negotiation_before_noise_or_data() {
     let mut socket =
         connect_with_startup_deadline(&format!("127.0.0.1:{port}"), Duration::from_secs(2));
     // A syntactically valid N1 hello whose only offer is unsupported by this executable.
-    frame_write(&mut socket, &[b'N', b'V', 1, 1, 0, 2]);
+    // The server may reject on the length prefix and close before this write lands
+    // (ECONNRESET on the wire) — that is the same terminal outcome the read below
+    // accepts, so the write must not fail the test on that race.
+    let unsupported = [b'N', b'V', 1, 1, 0, 2];
+    let mut unsupported_frame = Vec::with_capacity(4 + unsupported.len());
+    unsupported_frame.extend_from_slice(&(unsupported.len() as u32).to_be_bytes());
+    unsupported_frame.extend_from_slice(&unsupported);
+    match socket.write_all(&unsupported_frame) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        Err(error) => panic!("unexpected unsupported hello write error: {error}"),
+    }
     socket
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
