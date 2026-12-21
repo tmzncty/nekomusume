@@ -342,3 +342,12 @@ bash scripts/release/smoke-package.sh dist/*.tar.gz
   `064ff6f` 上 `scripts/check.sh` rc=0（52 suite，862 passed，0 failed）。
 - **P1-1 设计提案**：`docs/research/session-runtime-retention-proposal-20261221.md`
   （未改代码；等 maintainer 对 D019 / `events` 上界的决策）。
+- **P2-1 已修**（`a5f04f8`）：`impair-proxy` 新增 `--upstream-bind HOST:PORT`，
+  UDP 上游 socket 与 NAT rebind 共用同一地址；默认仍是与 upstream 同地址族的
+  loopback（IPv4 行为不变）。feimo 上 impair-proxy 单元 26 + e2e 18 全过；
+  跨回环快速验证用 `192.168.16.249:9410/9411`，上游看到源地址
+  `192.168.16.249`。
+- **P2-3 已记**（`a5f04f8`）：`docs/bench/isolated-warm-failover.md` 补
+  `01af251`/rustc 1.98.0 的 archive `e7284681…` 与 binary `a9abe059…` 哈希，
+  并注明哈希只在同一工具链内比较。
+- **未动**：P2-2（socks 空闲 600 s 拆除）待设计决策；§6 的未验证边界仍在。
