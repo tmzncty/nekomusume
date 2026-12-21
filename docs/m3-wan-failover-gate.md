@@ -2,9 +2,12 @@
 
 The `neko failover`, `neko failover-server`, and `neko failover-client`
 commands implement an executable bounded real-socket research runner. They
-validate `count` (1–64), payload size (1–1200 bytes), duration (1–30 seconds),
-and ports (40080–40100), default to loopback-safe operation, and use UDP primary
-plus TCP standby sockets.
+validate `count` (1–64), payload size (1–1170 bytes), duration (1–30 seconds),
+and the UDP/TCP port options (40080–40100) under default limits. The server
+defaults to wildcard IPv4 listeners. Always set both bind addresses and match
+their ports to the port options for an isolated run. The client defaults to
+loopback and accepts IPv4, bare IPv6 and bracketed IPv6 literals for `--addr`.
+It selects a matching UDP socket and uses the same peer IP for TCP.
 
 Both UDP admission and TCP resume perform canonical version negotiation before
 a fresh Noise handshake and bind the exact negotiation transcript into the
@@ -36,10 +39,15 @@ Session delivery state.
 
 ## Evidence boundary and next gate
 
-The existing real-socket scenario performs an explicit controlled application
-UDP stop. It proves the negotiated/authenticated runner and controlled resume
-path, not automatic detection of a natural UDP blackhole, configured health/PTO
-threshold crossing, or production failover. Pre-`f680702` evidence retains valid
+The default scenario performs a controlled application stop. In the automatic
+scenario the client observes missing authenticated delivery progress and can
+promote a ready TCP standby after three failed observation windows. The
+[isolated Linux regression](bench/isolated-warm-failover.md) exercises external
+datagram loss and application reply cessation. It covers a finite workload
+with a planned degradation boundary. Sustained healthy-path operation, natural
+WAN degradation and production failover remain unverified.
+
+Pre-`f680702` evidence retains valid
 negotiation, authenticated admission/resume, ordered server receive, and cleanup
 facts, but its old plaintext/opaque ACK wording is superseded; only post-fix runs
 may establish authenticated exact-semantic Session `DeliveryAck` evidence.
