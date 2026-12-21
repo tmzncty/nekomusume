@@ -28,7 +28,8 @@ use neko_crypto::{
     TrustPolicy, TrustRecord, TrustStatus,
 };
 use neko_session::{
-    InboundRecord, ProcessMessage, RuntimeLimits, SessionId, SessionRuntime, StreamId,
+    InboundRecord, ProcessMessage, RuntimeEventKind, RuntimeLimits, SessionId, SessionRuntime,
+    StreamId,
 };
 use neko_wire::{NEGOTIATION_VERSION, NegotiationRole, VersionNegotiator};
 use std::collections::{HashSet, VecDeque};
@@ -501,81 +502,101 @@ enum Inbound {
 /// Read one sealed frame from `reader` (a private clone of the neko socket),
 /// then process it against the shared session/runtime: receive + ack inbound
 /// records, surface acks, never block while holding the lock.
+///
+/// D078: a record already delivered (an idempotent duplicate — including a
+/// replay wholly inside the released prefix) is acknowledged again but not
+/// delivered, so the loop keeps reading until a payload or an ack surfaces
+/// or the deadline expires.
 fn read_inbound(
     reader: &mut TcpStream,
     shared: &Arc<Mutex<Shared>>,
     deadline: Instant,
 ) -> Result<Inbound, String> {
-    let wire = frame_read_until(reader, deadline)?;
-    let mut g = shared.lock().unwrap();
-    let plain = g
-        .session
-        .open(&wire)
-        .map_err(|_| "unauthenticated transport frame".to_string())?;
-    let msg =
-        ProcessMessage::decode(&plain).map_err(|_| "malformed process message".to_string())?;
-    match msg {
-        ProcessMessage::Data { session, record } => {
-            if session != SESSION || record.stream != STREAM {
-                return Err("record bound mismatch".into());
+    loop {
+        let wire = frame_read_until(reader, deadline)?;
+        let mut g = shared.lock().unwrap();
+        let plain = g
+            .session
+            .open(&wire)
+            .map_err(|_| "unauthenticated transport frame".to_string())?;
+        let msg =
+            ProcessMessage::decode(&plain).map_err(|_| "malformed process message".to_string())?;
+        match msg {
+            ProcessMessage::Data { session, record } => {
+                if session != SESSION || record.stream != STREAM {
+                    return Err("record bound mismatch".into());
+                }
+                let (offset, len) = (record.offset, record.data.len());
+                g.now_ms += 1;
+                let now = g.now_ms;
+                g.runtime
+                    .receive(
+                        InboundRecord {
+                            stream: record.stream,
+                            offset: record.offset,
+                            data: record.data,
+                        },
+                        now,
+                    )
+                    .map_err(|_| "out-of-order or over-limit record".to_string())?;
+                // A successful receive emits exactly one event: DataReceived
+                // for a new record, DuplicateDedup for an idempotent replay.
+                let duplicate = g.runtime.events().last().map(|e| e.kind)
+                    == Some(RuntimeEventKind::DuplicateDedup);
+                // Ack before popping so the peer's stop-and-wait never waits on
+                // our local consumption.
+                let ack = ProcessMessage::DeliveryAck {
+                    session: SESSION,
+                    stream: STREAM,
+                    offset,
+                    len,
+                };
+                let ack_wire = g
+                    .session
+                    .seal(
+                        &ack.encode()
+                            .map_err(|_| "message encode failed".to_string())?,
+                    )
+                    .map_err(|_| "encryption failed".to_string())?;
+                frame_write(&mut g.neko, &ack_wire)?;
+                if duplicate {
+                    // Nothing was queued for a duplicate: keep reading.
+                    continue;
+                }
+                g.now_ms += 1;
+                let now = g.now_ms;
+                let inbound = g
+                    .runtime
+                    .pop_receive(now)
+                    .map_err(|_| "receive release failed".to_string())?
+                    .ok_or("receive starved")?;
+                // D078: the DeliveryAck frame is out and the record is
+                // delivered locally — release its prefix from the runtime's
+                // retention history so retained bytes stay bounded. The
+                // watermark is the popped record's end, not the wire fields.
+                g.runtime
+                    .release_confirmed_prefix(
+                        STREAM,
+                        inbound.offset + inbound.data.len() as u64,
+                        now,
+                    )
+                    .map_err(|_| "prefix release rejected".to_string())?;
+                // The application tag byte stays in the payload; every consumer
+                // (connect-phase both sides, pump downloader) parses it itself.
+                let fin = !inbound.data.is_empty() && inbound.data[0] == TAG_FIN;
+                return Ok(Inbound::Payload {
+                    data: inbound.data,
+                    fin,
+                });
             }
-            let (offset, len) = (record.offset, record.data.len());
-            g.now_ms += 1;
-            let now = g.now_ms;
-            g.runtime
-                .receive(
-                    InboundRecord {
-                        stream: record.stream,
-                        offset: record.offset,
-                        data: record.data,
-                    },
-                    now,
-                )
-                .map_err(|_| "out-of-order or over-limit record".to_string())?;
-            // Ack before popping so the peer's stop-and-wait never waits on
-            // our local consumption.
-            let ack = ProcessMessage::DeliveryAck {
+            ProcessMessage::DeliveryAck {
                 session: SESSION,
                 stream: STREAM,
                 offset,
                 len,
-            };
-            let ack_wire = g
-                .session
-                .seal(
-                    &ack.encode()
-                        .map_err(|_| "message encode failed".to_string())?,
-                )
-                .map_err(|_| "encryption failed".to_string())?;
-            frame_write(&mut g.neko, &ack_wire)?;
-            g.now_ms += 1;
-            let now = g.now_ms;
-            let inbound = g
-                .runtime
-                .pop_receive(now)
-                .map_err(|_| "receive release failed".to_string())?
-                .ok_or("receive starved")?;
-            // D078: the DeliveryAck frame is out and the record is delivered
-            // locally — release its prefix from the runtime's retention
-            // history so retained bytes stay bounded.
-            g.runtime
-                .release_confirmed_prefix(STREAM, offset + len as u64, now)
-                .map_err(|_| "prefix release rejected".to_string())?;
-            // The application tag byte stays in the payload; every consumer
-            // (connect-phase both sides, pump downloader) parses it itself.
-            let fin = !inbound.data.is_empty() && inbound.data[0] == TAG_FIN;
-            Ok(Inbound::Payload {
-                data: inbound.data,
-                fin,
-            })
+            } => return Ok(Inbound::Ack { offset, len }),
+            _ => return Err("unexpected process message".into()),
         }
-        ProcessMessage::DeliveryAck {
-            session: SESSION,
-            stream: STREAM,
-            offset,
-            len,
-        } => Ok(Inbound::Ack { offset, len }),
-        _ => Err("unexpected process message".into()),
     }
 }
 

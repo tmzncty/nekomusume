@@ -142,6 +142,10 @@ fn receiver_process(
     runtime.open_stream(STREAM, 0).unwrap();
     let mut application = Vec::new();
     let mut resumes = 0;
+    // D078: the event history is a bounded ring, so duplicates are tallied
+    // against the monotonic seq cursor rather than by re-counting the log.
+    let mut dedup = 0usize;
+    let mut cursor = runtime.events().last().map(|e| e.seq);
     while let Ok(bytes) = transport.recv() {
         match ProcessMessage::decode(&bytes).unwrap() {
             ProcessMessage::Resume { binding } => {
@@ -158,10 +162,6 @@ fn receiver_process(
             }
             ProcessMessage::Data { session, record } => {
                 assert_eq!(session, SESSION);
-                let before = runtime
-                    .observable_events()
-                    .filter(|e| e.kind == RuntimeEventKind::DataReceived)
-                    .count();
                 runtime
                     .receive(
                         InboundRecord {
@@ -172,11 +172,19 @@ fn receiver_process(
                         3,
                     )
                     .unwrap();
-                let after = runtime
-                    .observable_events()
-                    .filter(|e| e.kind == RuntimeEventKind::DataReceived)
-                    .count();
-                if after != before {
+                let mut delivered = false;
+                for event in runtime.events() {
+                    if Some(event.seq) <= cursor {
+                        continue;
+                    }
+                    cursor = Some(event.seq);
+                    match event.kind {
+                        RuntimeEventKind::DataReceived => delivered = true,
+                        RuntimeEventKind::DuplicateDedup => dedup += 1,
+                        _ => {}
+                    }
+                }
+                if delivered {
                     let delivered = runtime.pop_receive(4).unwrap().unwrap();
                     acknowledgements
                         .send(
@@ -204,10 +212,6 @@ fn receiver_process(
     }
     runtime.close_graceful(5).unwrap();
     runtime.close_remote(6).unwrap();
-    let dedup = runtime
-        .observable_events()
-        .filter(|e| e.kind == RuntimeEventKind::DuplicateDedup)
-        .count();
     report
         .send((application, runtime.state(), dedup, resumes))
         .unwrap();

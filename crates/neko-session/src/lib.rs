@@ -1861,17 +1861,20 @@ impl SessionRuntime {
     /// The caller affirms it has sent DeliveryAck coverage up to `watermark`
     /// (exclusive upper bound of delivered bytes). Entries in `received`
     /// whose `offset + len <= watermark` are deleted; the reclaimed byte
-    /// count is returned and deducted from `total_bytes`. The watermark is
-    /// recorded so a later replay wholly inside that prefix is still accepted
-    /// as an idempotent duplicate (`Ok(())` + `DuplicateDedup`), never
-    /// `Protocol`.
+    /// count is returned and deducted from `total_bytes`. The recorded
+    /// release watermark is the end of the contiguous reclaimed prefix (the
+    /// largest `offset + len` actually deleted) — NOT the requested
+    /// `watermark` — so a later replay wholly inside that prefix is still
+    /// accepted as an idempotent duplicate (`Ok(())` + `DuplicateDedup`),
+    /// never `Protocol`. An entry that straddles the requested watermark is
+    /// retained and keeps exact comparison.
     ///
     /// Lossy by construction: the reclaimed prefix keeps no payload bytes, so
     /// a conflicting record (same offset, different content) that falls
     /// wholly inside the released prefix cannot be detected — it is accepted
     /// as a duplicate. Exact conflict detection for the unreleased prefix is
     /// unchanged. The watermark only moves forward; `watermark > next_receive`
-    /// is `Protocol`, and a repeated call at or below the recorded watermark
+    /// is `Protocol`, and a call at or below the recorded release watermark
     /// is an idempotent `Ok(0)`. Callers that never call this API see the
     /// original behavior.
     pub fn release_confirmed_prefix(
@@ -1892,7 +1895,8 @@ impl SessionRuntime {
         if watermark > next_receive {
             return Err(RuntimeError::Protocol);
         }
-        if watermark <= self.released_receive.get(&stream).copied().unwrap_or(0) {
+        let released = self.released_receive.get(&stream).copied().unwrap_or(0);
+        if watermark <= released {
             return Ok(0);
         }
         let covered: Vec<(StreamId, u64)> = self
@@ -1902,13 +1906,19 @@ impl SessionRuntime {
             .map(|(key, _)| *key)
             .collect();
         let mut reclaimed = 0usize;
+        let mut prefix_end = released;
         for key in covered {
             if let Some(data) = self.received.remove(&key) {
                 reclaimed += data.len();
+                prefix_end = prefix_end.max(key.1.saturating_add(data.len() as u64));
             }
         }
+        if reclaimed == 0 {
+            return Ok(0);
+        }
+        debug_assert!(self.total_bytes >= reclaimed);
         self.total_bytes = self.total_bytes.saturating_sub(reclaimed);
-        self.released_receive.insert(stream, watermark);
+        self.released_receive.insert(stream, prefix_end);
         Ok(reclaimed)
     }
 
@@ -1937,6 +1947,7 @@ impl SessionRuntime {
             return Ok(0);
         }
         let delta = usize::try_from(confirmed - released).map_err(|_| RuntimeError::TotalLimit)?;
+        debug_assert!(self.total_bytes >= delta);
         self.total_bytes = self.total_bytes.saturating_sub(delta);
         self.released_send.insert(stream, confirmed);
         Ok(delta)
@@ -4418,5 +4429,122 @@ mod runtime_contract_boundary_tests {
         assert_eq!(r.events().count(), EVENT_HISTORY_CAP);
         assert_eq!(r.events_dropped(), emitted + 1 - EVENT_HISTORY_CAP as u64);
         assert_eq!(r.events().last().unwrap().kind, RuntimeEventKind::Error);
+    }
+
+    #[test]
+    fn release_prefix_keeps_a_straddling_entry_exact() {
+        let mut r = SessionRuntime::new(SessionId(1), lim(), 0).unwrap();
+        r.open_stream(StreamId(1), 0).unwrap();
+        r.receive(rec(0, b"abcd"), 1).unwrap();
+        r.receive(rec(4, b"efgh"), 2).unwrap();
+        assert_eq!(r.pop_receive(2).unwrap().unwrap().data, b"abcd");
+        assert_eq!(r.pop_receive(2).unwrap().unwrap().data, b"efgh");
+        // watermark 6 lands inside [4,8): only [0,4) is reclaimed and the
+        // released watermark stops at the end of the contiguous prefix (4).
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 6, 3), Ok(4));
+        assert_eq!(r.total_bytes(), 4);
+        assert!(r.received.contains_key(&(StreamId(1), 4)));
+        assert_eq!(r.released_receive.get(&StreamId(1)).copied(), Some(4));
+
+        // A replay straddling the retained entry is not covered by the
+        // released prefix and cannot match the exact bytes → Protocol.
+        assert_eq!(r.receive(rec(4, b"ef"), 4), Err(RuntimeError::Protocol));
+        // A replay wholly inside the released prefix is a duplicate.
+        assert_eq!(r.receive(rec(0, b"abcd"), 5), Ok(()));
+        assert_eq!(duplicate_dedup_events(&r), 1);
+        assert_eq!(r.pop_receive(5).unwrap(), None);
+
+        // Releasing past the retained entry reclaims it.
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 8, 6), Ok(4));
+        assert_eq!(r.total_bytes(), 0);
+        assert_eq!(r.released_receive.get(&StreamId(1)).copied(), Some(8));
+    }
+
+    #[test]
+    fn release_watermarks_are_isolated_per_stream() {
+        let mut r = SessionRuntime::new(SessionId(1), lim(), 0).unwrap();
+        r.open_stream(StreamId(1), 0).unwrap();
+        r.open_stream(StreamId(2), 0).unwrap();
+        r.receive(rec(0, b"abcd"), 1).unwrap();
+        r.receive(
+            InboundRecord {
+                stream: StreamId(2),
+                offset: 0,
+                data: b"wxyz".to_vec(),
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(r.total_bytes(), 8);
+
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 4, 2), Ok(4));
+        assert_eq!(r.total_bytes(), 4);
+        assert!(r.received.contains_key(&(StreamId(2), 0)));
+        assert!(!r.released_receive.contains_key(&StreamId(2)));
+
+        // Stream 2's exact duplicate and conflict detection are untouched.
+        assert_eq!(r.receive(rec(0, b"abcd"), 3), Ok(()));
+        assert_eq!(
+            r.receive(
+                InboundRecord {
+                    stream: StreamId(2),
+                    offset: 0,
+                    data: b"WXYZ".to_vec(),
+                },
+                3,
+            ),
+            Err(RuntimeError::Protocol)
+        );
+        assert_eq!(r.release_confirmed_prefix(StreamId(2), 4, 4), Ok(4));
+        assert_eq!(r.total_bytes(), 0);
+    }
+
+    #[test]
+    fn release_after_cancel_is_cancelled_and_watermarks_are_cleared() {
+        let mut r = SessionRuntime::new(SessionId(1), lim(), 0).unwrap();
+        r.open_stream(StreamId(1), 0).unwrap();
+        r.receive(rec(0, b"abcd"), 1).unwrap();
+        r.queue_send(StreamId(1), b"aaaa", 1).unwrap();
+        r.pop_send(1).unwrap();
+        r.delivery_ack(StreamId(1), 0, 4, 2).unwrap();
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 4, 2), Ok(4));
+        assert_eq!(r.release_confirmed_send(StreamId(1), 2), Ok(4));
+        assert_eq!(r.released_receive.get(&StreamId(1)).copied(), Some(4));
+        assert_eq!(r.released_send.get(&StreamId(1)).copied(), Some(4));
+
+        r.cancel(3).unwrap();
+        assert!(r.released_receive.is_empty());
+        assert!(r.released_send.is_empty());
+        assert_eq!(
+            r.release_confirmed_prefix(StreamId(1), 4, 4),
+            Err(RuntimeError::Cancelled)
+        );
+        assert_eq!(
+            r.release_confirmed_send(StreamId(1), 4),
+            Err(RuntimeError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn mixed_send_and_receive_bytes_deduct_independently() {
+        let mut r = SessionRuntime::new(SessionId(1), lim(), 0).unwrap();
+        r.open_stream(StreamId(1), 0).unwrap();
+        r.queue_send(StreamId(1), b"aaaa", 1).unwrap();
+        r.pop_send(1).unwrap();
+        r.receive(rec(0, b"bbbb"), 2).unwrap();
+        r.receive(rec(4, b"cccc"), 3).unwrap();
+        assert_eq!(r.total_bytes(), 12);
+
+        r.delivery_ack(StreamId(1), 0, 4, 4).unwrap();
+        assert_eq!(r.release_confirmed_send(StreamId(1), 4), Ok(4));
+        assert_eq!(r.total_bytes(), 8);
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 4, 5), Ok(4));
+        assert_eq!(r.total_bytes(), 4);
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 8, 6), Ok(4));
+        assert_eq!(r.total_bytes(), 0);
+        // Neither side releases twice.
+        assert_eq!(r.release_confirmed_send(StreamId(1), 7), Ok(0));
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 8, 7), Ok(0));
+        assert_eq!(r.total_bytes(), 0);
     }
 }

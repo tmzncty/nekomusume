@@ -4,7 +4,8 @@ use neko_crypto::{
     TrustPolicy, TrustRecord, TrustStatus,
 };
 use neko_session::{
-    InboundRecord, ProcessMessage, RuntimeLimits, SessionId, SessionRuntime, StreamId,
+    InboundRecord, ProcessMessage, RuntimeEventKind, RuntimeLimits, SessionId, SessionRuntime,
+    StreamId,
 };
 use neko_wire::{NEGOTIATION_VERSION, NegotiationRole, VersionNegotiator};
 use std::io::{Read, Write};
@@ -288,6 +289,32 @@ fn config(args: &[String]) -> (usize, usize, usize, usize, usize) {
     bounds(v.0, v.1, v.2).unwrap_or_else(|e| fail(e.into()));
     v
 }
+/// D078: the runtime event history is a bounded ring, so the client tallies
+/// advance by the monotonic `seq` cursor instead of re-scanning the log —
+/// counting the whole retained log would silently truncate on long runs.
+#[derive(Default)]
+struct EventTally {
+    cursor: Option<u64>,
+    window_exhausted: usize,
+    ack_released: usize,
+    resumed: usize,
+}
+impl EventTally {
+    fn advance(&mut self, runtime: &SessionRuntime) {
+        for event in runtime.events() {
+            if Some(event.seq) <= self.cursor {
+                continue;
+            }
+            self.cursor = Some(event.seq);
+            match event.kind {
+                RuntimeEventKind::WindowExhausted => self.window_exhausted += 1,
+                RuntimeEventKind::AckReleased => self.ack_released += 1,
+                RuntimeEventKind::Resumed => self.resumed += 1,
+                _ => {}
+            }
+        }
+    }
+}
 pub fn run(args: &[String]) {
     crate::measurement::emit_marker();
     let mode = args
@@ -423,10 +450,13 @@ pub fn run(args: &[String]) {
             runtime.open_stream(StreamId(stream as u64 + 1), 0).unwrap();
         }
         let mut sent = 0usize;
+        let mut tally = EventTally::default();
+        tally.advance(&runtime);
         let flush = |runtime: &mut SessionRuntime,
                      socket: &mut TcpStream,
                      secure: &mut SecureSession,
-                     sent: &mut usize| {
+                     sent: &mut usize,
+                     tally: &mut EventTally| {
             while let Some(record) = runtime.pop_send(*sent as u64).unwrap() {
                 let stream = record.stream;
                 let offset = record.offset;
@@ -459,6 +489,7 @@ pub fn run(args: &[String]) {
                 runtime
                     .delivery_ack(stream, offset, len, *sent as u64)
                     .unwrap();
+                tally.advance(runtime);
                 *sent += 1;
             }
         };
@@ -468,29 +499,45 @@ pub fn run(args: &[String]) {
                 let data = vec![(stream + round) as u8; bytes];
                 loop {
                     match runtime.queue_send(id, &data, sent as u64) {
-                        Ok(_) => break,
+                        Ok(_) => {
+                            tally.advance(&runtime);
+                            break;
+                        }
                         Err(neko_session::RuntimeError::QueueFull) => {
-                            flush(&mut runtime, &mut socket, &mut secure, &mut sent);
+                            tally.advance(&runtime);
+                            flush(
+                                &mut runtime,
+                                &mut socket,
+                                &mut secure,
+                                &mut sent,
+                                &mut tally,
+                            );
                         }
                         Err(error) => fail(format!("queue failed: {error:?}")),
                     }
                 }
             }
         }
-        flush(&mut runtime, &mut socket, &mut secure, &mut sent);
+        flush(
+            &mut runtime,
+            &mut socket,
+            &mut secure,
+            &mut sent,
+            &mut tally,
+        );
         let events: Vec<_> = runtime.observable_events().map(|e| e.kind.name()).collect();
-        let count = |name: &str| events.iter().filter(|kind| **kind == name).count();
         println!(
-            "{{\"ok\":true,\"role\":\"client\",\"streams\":{},\"records_per_stream\":{},\"bytes_per_record\":{},\"records\":{},\"payload_bytes\":{},\"window_exhausted\":{},\"ack_released\":{},\"resumed\":{},\"events\":\"{}\"}}",
+            "{{\"ok\":true,\"role\":\"client\",\"streams\":{},\"records_per_stream\":{},\"bytes_per_record\":{},\"records\":{},\"payload_bytes\":{},\"window_exhausted\":{},\"ack_released\":{},\"resumed\":{},\"events\":\"{}\",\"events_dropped\":{}}}",
             streams,
             records,
             bytes,
             sent,
             total,
-            count("window_exhausted"),
-            count("ack_released"),
-            count("resumed"),
-            events.join(",")
+            tally.window_exhausted,
+            tally.ack_released,
+            tally.resumed,
+            events.join(","),
+            runtime.events_dropped()
         );
     }
 }
