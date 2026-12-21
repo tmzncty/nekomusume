@@ -57,8 +57,10 @@ const PUMP_WINDOW: usize = 6;
 /// ≤ 262 B; 512 B is ample headroom).
 const SOCKS_CAP: usize = 512;
 const MAX_FRAME: usize = neko_session::PROCESS_FRAME_MAX + 8 + neko_crypto::RECORD_CONTEXT_LEN + 16;
-/// D071 decision 4: socks rides the D068 measurement exception without
-/// widening it — session total bytes hard-capped at 2 GiB.
+/// D071 decision 4 / D078: socks rides the D068 measurement exception
+/// without widening it. After D078 this 2 GiB cap bounds *unreleased* bytes
+/// (confirmed receive prefixes and confirmed send bytes are reclaimed), so it
+/// is a byte gate, not a connection-lifetime ceiling.
 const SESSION_TOTAL_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const EXCHANGE_DEADLINE: Duration = Duration::from_secs(5);
 /// Hard idle cap: a neko socket silent this long is a dead session. Shorter
@@ -477,7 +479,14 @@ impl Shared {
         self.now_ms += 1;
         self.runtime
             .delivery_ack(STREAM, offset, len, self.now_ms)
-            .map_err(|_| "delivery ack rejected".to_string())
+            .map_err(|_| "delivery ack rejected".to_string())?;
+        // D078: reclaim the newly confirmed send bytes from the runtime byte
+        // budget — `SESSION_TOTAL_BYTES` gates unreleased bytes, not
+        // connection lifetime.
+        self.runtime
+            .release_confirmed_send(STREAM, self.now_ms)
+            .map(|_| ())
+            .map_err(|_| "confirmed send release rejected".to_string())
     }
 }
 
@@ -546,6 +555,12 @@ fn read_inbound(
                 .pop_receive(now)
                 .map_err(|_| "receive release failed".to_string())?
                 .ok_or("receive starved")?;
+            // D078: the DeliveryAck frame is out and the record is delivered
+            // locally — release its prefix from the runtime's retention
+            // history so retained bytes stay bounded.
+            g.runtime
+                .release_confirmed_prefix(STREAM, offset + len as u64, now)
+                .map_err(|_| "prefix release rejected".to_string())?;
             // The application tag byte stays in the payload; every consumer
             // (connect-phase both sides, pump downloader) parses it itself.
             let fin = !inbound.data.is_empty() && inbound.data[0] == TAG_FIN;

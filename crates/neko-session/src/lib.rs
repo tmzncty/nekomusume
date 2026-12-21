@@ -25,6 +25,11 @@ pub const MEASUREMENT_MAX_RUNTIME_TOTAL_BYTES: usize = 2 << 30; // 2 GiB
 pub const MEASUREMENT_MAX_RUNTIME_QUEUE_RECORDS: usize = 1 << 22; // 4 Mi
 pub const MEASUREMENT_MAX_RUNTIME_QUEUE_BYTES: usize = 2 << 30; // 2 GiB, lockstep with total
 const MAX_RUNTIME_STREAM_ID: u64 = u64::MAX - 1;
+/// D078: fixed capacity of the `SessionRuntime` event ring. When the ring is
+/// full the oldest event is dropped and `events_dropped` is incremented;
+/// `RuntimeEvent::seq` keeps increasing monotonically. Sessions below the cap
+/// observe the same events as before.
+pub const EVENT_HISTORY_CAP: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryEpoch(pub u64);
@@ -1390,6 +1395,13 @@ pub struct SessionRuntime {
     recv: VecDeque<InboundRecord>,
     received: BTreeMap<(StreamId, u64), Vec<u8>>,
     confirmed: BTreeMap<StreamId, u64>,
+    /// D078: per-stream highest receive watermark whose delivered prefix has
+    /// been released by `release_confirmed_prefix`. Later replays wholly
+    /// inside this prefix are accepted as idempotent duplicates.
+    released_receive: BTreeMap<StreamId, u64>,
+    /// D078: per-stream highest `confirmed` watermark already reclaimed from
+    /// `total_bytes` by `release_confirmed_send`.
+    released_send: BTreeMap<StreamId, u64>,
     /// Highest drained send end per stream — a byte range counts as sent only
     /// once `pop_send` has drained it across the send-drain boundary.
     sent: BTreeMap<StreamId, u64>,
@@ -1402,7 +1414,8 @@ pub struct SessionRuntime {
     last_activity_ms: u64,
     close_deadline_ms: Option<u64>,
     cancelled: bool,
-    events: Vec<RuntimeEvent>,
+    events: VecDeque<RuntimeEvent>,
+    events_dropped: u64,
     next_event: u64,
 }
 impl SessionRuntime {
@@ -1433,6 +1446,8 @@ impl SessionRuntime {
             recv: VecDeque::new(),
             received: BTreeMap::new(),
             confirmed: BTreeMap::new(),
+            released_receive: BTreeMap::new(),
+            released_send: BTreeMap::new(),
             sent: BTreeMap::new(),
             send_inflight: BTreeMap::new(),
             recv_window_used: BTreeMap::new(),
@@ -1443,7 +1458,8 @@ impl SessionRuntime {
             last_activity_ms: now_ms,
             close_deadline_ms: None,
             cancelled: false,
-            events: Vec::new(),
+            events: VecDeque::new(),
+            events_dropped: 0,
             next_event: 0,
         };
         r.event(now_ms, RuntimeEventKind::SessionOpened);
@@ -1492,6 +1508,8 @@ impl SessionRuntime {
             recv: VecDeque::new(),
             received: BTreeMap::new(),
             confirmed: BTreeMap::new(),
+            released_receive: BTreeMap::new(),
+            released_send: BTreeMap::new(),
             sent: BTreeMap::new(),
             send_inflight: BTreeMap::new(),
             recv_window_used: BTreeMap::new(),
@@ -1502,7 +1520,8 @@ impl SessionRuntime {
             last_activity_ms: now_ms,
             close_deadline_ms: None,
             cancelled: false,
-            events: Vec::new(),
+            events: VecDeque::new(),
+            events_dropped: 0,
             next_event: 0,
         };
         r.event(now_ms, RuntimeEventKind::SessionOpened);
@@ -1535,6 +1554,11 @@ impl SessionRuntime {
     }
     pub fn events(&self) -> impl Iterator<Item = &RuntimeEvent> {
         self.events.iter()
+    }
+    /// D078: lifetime count of events evicted from the bounded event ring
+    /// (`EVENT_HISTORY_CAP`). Survives terminalization like `next_event`.
+    pub fn events_dropped(&self) -> u64 {
+        self.events_dropped
     }
     pub fn open_stream(&mut self, stream: StreamId, now_ms: u64) -> Result<(), RuntimeError> {
         self.check(now_ms)?;
@@ -1695,6 +1719,21 @@ impl SessionRuntime {
                 self.event(now_ms, RuntimeEventKind::DuplicateDedup);
                 return Ok(());
             }
+            // D078: the released prefix keeps no payload, so a replay whose
+            // whole range was already released is accepted as an idempotent
+            // duplicate instead of `Protocol`. Conflict detection degrades
+            // inside that prefix by design; the unreleased prefix keeps the
+            // exact comparison above.
+            if record.offset.saturating_add(record.data.len() as u64)
+                <= self
+                    .released_receive
+                    .get(&record.stream)
+                    .copied()
+                    .unwrap_or(0)
+            {
+                self.event(now_ms, RuntimeEventKind::DuplicateDedup);
+                return Ok(());
+            }
             return Err(RuntimeError::Protocol);
         }
         if record.offset != next_receive {
@@ -1817,6 +1856,92 @@ impl SessionRuntime {
         self.confirmed.get(&stream).copied().unwrap_or(0)
     }
 
+    /// D078: reclaim the already-acknowledged receive prefix of `stream`.
+    ///
+    /// The caller affirms it has sent DeliveryAck coverage up to `watermark`
+    /// (exclusive upper bound of delivered bytes). Entries in `received`
+    /// whose `offset + len <= watermark` are deleted; the reclaimed byte
+    /// count is returned and deducted from `total_bytes`. The watermark is
+    /// recorded so a later replay wholly inside that prefix is still accepted
+    /// as an idempotent duplicate (`Ok(())` + `DuplicateDedup`), never
+    /// `Protocol`.
+    ///
+    /// Lossy by construction: the reclaimed prefix keeps no payload bytes, so
+    /// a conflicting record (same offset, different content) that falls
+    /// wholly inside the released prefix cannot be detected — it is accepted
+    /// as a duplicate. Exact conflict detection for the unreleased prefix is
+    /// unchanged. The watermark only moves forward; `watermark > next_receive`
+    /// is `Protocol`, and a repeated call at or below the recorded watermark
+    /// is an idempotent `Ok(0)`. Callers that never call this API see the
+    /// original behavior.
+    pub fn release_confirmed_prefix(
+        &mut self,
+        stream: StreamId,
+        watermark: u64,
+        now_ms: u64,
+    ) -> Result<usize, RuntimeError> {
+        self.check(now_ms)?;
+        if stream.0 > MAX_RUNTIME_STREAM_ID {
+            return Err(RuntimeError::InvalidStreamId);
+        }
+        let next_receive = self
+            .streams
+            .get(&stream)
+            .ok_or(RuntimeError::UnknownStream)?
+            .next_receive;
+        if watermark > next_receive {
+            return Err(RuntimeError::Protocol);
+        }
+        if watermark <= self.released_receive.get(&stream).copied().unwrap_or(0) {
+            return Ok(0);
+        }
+        let covered: Vec<(StreamId, u64)> = self
+            .received
+            .range((stream, 0)..=(stream, u64::MAX))
+            .filter(|((_, offset), data)| offset.saturating_add(data.len() as u64) <= watermark)
+            .map(|(key, _)| *key)
+            .collect();
+        let mut reclaimed = 0usize;
+        for key in covered {
+            if let Some(data) = self.received.remove(&key) {
+                reclaimed += data.len();
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_sub(reclaimed);
+        self.released_receive.insert(stream, watermark);
+        Ok(reclaimed)
+    }
+
+    /// D078: reclaim the already-confirmed send byte budget of `stream`.
+    ///
+    /// `delivery_ack` keeps its own semantics; this only deducts the
+    /// increment between the current `confirmed` watermark and the last
+    /// released watermark from `total_bytes`, so the byte budget tracks
+    /// unreleased bytes rather than connection lifetime. Idempotent: a
+    /// repeat with no new confirmation returns `Ok(0)`.
+    pub fn release_confirmed_send(
+        &mut self,
+        stream: StreamId,
+        now_ms: u64,
+    ) -> Result<usize, RuntimeError> {
+        self.check(now_ms)?;
+        if stream.0 > MAX_RUNTIME_STREAM_ID {
+            return Err(RuntimeError::InvalidStreamId);
+        }
+        if !self.streams.contains_key(&stream) {
+            return Err(RuntimeError::UnknownStream);
+        }
+        let confirmed = self.confirmed.get(&stream).copied().unwrap_or(0);
+        let released = self.released_send.get(&stream).copied().unwrap_or(0);
+        if confirmed <= released {
+            return Ok(0);
+        }
+        let delta = usize::try_from(confirmed - released).map_err(|_| RuntimeError::TotalLimit)?;
+        self.total_bytes = self.total_bytes.saturating_sub(delta);
+        self.released_send.insert(stream, confirmed);
+        Ok(delta)
+    }
+
     pub fn pop_receive(&mut self, now_ms: u64) -> Result<Option<InboundRecord>, RuntimeError> {
         self.check(now_ms)?;
         let x = self.recv.pop_front();
@@ -1873,15 +1998,20 @@ impl SessionRuntime {
     }
     /// Releases every runtime-owned in-progress state on terminalization
     /// (remote close, cancel, idle timeout, close deadline): send/recv queues,
-    /// dedup history, confirmation watermarks, per-stream and session window
-    /// accounting, and queued bytes. Lifetime/cumulative facts that
-    /// intentionally survive (`total_bytes`, `last_activity_ms`, the event
-    /// log, `next_event`, `cancelled`) are preserved.
+    /// dedup history, confirmation and release watermarks, per-stream and
+    /// session window accounting, and queued bytes. Lifetime/cumulative facts
+    /// that intentionally survive (`total_bytes`, `last_activity_ms`, the
+    /// bounded event ring, `events_dropped`, `next_event`, `cancelled`) are
+    /// preserved.
     fn clear_runtime_state(&mut self) {
         self.send.clear();
         self.recv.clear();
         self.received.clear();
         self.confirmed.clear();
+        // D078: the release watermarks are runtime-owned stream state and
+        // clear together with the streams they describe.
+        self.released_receive.clear();
+        self.released_send.clear();
         // H-I4-086: sent/drained bookkeeping is runtime-owned — release on
         // terminal paths together with the other send-side state.
         self.sent.clear();
@@ -1893,8 +2023,8 @@ impl SessionRuntime {
         // H-R9-079: release remaining live-session ownership — the stream map
         // (per-stream mutable state/next_send/next_receive) and the armed
         // graceful-close deadline do not survive terminalization. Only the
-        // documented lifetime facts (events, total_bytes, last_activity_ms,
-        // cancelled) are retained.
+        // documented lifetime facts (bounded event ring, events_dropped,
+        // total_bytes, last_activity_ms, cancelled) are retained.
         self.streams.clear();
         self.close_deadline_ms = None;
     }
@@ -1916,7 +2046,13 @@ impl SessionRuntime {
     fn event(&mut self, at: u64, kind: RuntimeEventKind) {
         let seq = self.next_event;
         self.next_event += 1;
-        self.events.push(RuntimeEvent {
+        // D078: the event history is a fixed-capacity ring — drop the oldest
+        // entry when full; `seq` keeps increasing monotonically.
+        if self.events.len() >= EVENT_HISTORY_CAP {
+            self.events.pop_front();
+            self.events_dropped += 1;
+        }
+        self.events.push_back(RuntimeEvent {
             seq,
             at_ms: at,
             kind,
@@ -4072,5 +4208,215 @@ mod runtime_contract_boundary_tests {
         assert!(DatagramRuntime::new(0, 1).is_err());
         assert!(DatagramRuntime::new(1, 0).is_err());
         assert!(DatagramRuntime::new(1, 1).is_ok());
+    }
+
+    // ------------------------------------------------------------ D078 P1-1
+
+    fn rec(offset: u64, data: &[u8]) -> InboundRecord {
+        InboundRecord {
+            stream: StreamId(1),
+            offset,
+            data: data.to_vec(),
+        }
+    }
+
+    fn duplicate_dedup_events(r: &SessionRuntime) -> usize {
+        r.events()
+            .filter(|e| e.kind == RuntimeEventKind::DuplicateDedup)
+            .count()
+    }
+
+    #[test]
+    fn release_confirmed_prefix_reclaims_only_the_covered_prefix() {
+        let mut r = SessionRuntime::new(SessionId(1), lim(), 0).unwrap();
+        r.open_stream(StreamId(1), 0).unwrap();
+        r.receive(rec(0, b"abcd"), 1).unwrap();
+        r.receive(rec(4, b"efgh"), 2).unwrap();
+        assert_eq!(r.total_bytes(), 8);
+
+        // Watermark past the next receive offset fails closed; unknown and
+        // oversized stream ids keep their existing classes.
+        assert_eq!(
+            r.release_confirmed_prefix(StreamId(1), 9, 3),
+            Err(RuntimeError::Protocol)
+        );
+        assert_eq!(
+            r.release_confirmed_prefix(StreamId(2), 4, 3),
+            Err(RuntimeError::UnknownStream)
+        );
+        assert_eq!(
+            r.release_confirmed_prefix(StreamId(MAX_RUNTIME_STREAM_ID + 1), 0, 3),
+            Err(RuntimeError::InvalidStreamId)
+        );
+
+        // A watermark covering only [0,4) reclaims only that entry and
+        // returns its byte count.
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 4, 3), Ok(4));
+        assert_eq!(r.total_bytes(), 4);
+        assert!(!r.received.contains_key(&(StreamId(1), 0)));
+        assert!(r.received.contains_key(&(StreamId(1), 4)));
+
+        // Repeats (including a backwards watermark) are idempotent: Ok(0)
+        // and no rollback of the released watermark.
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 4, 4), Ok(0));
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 2, 4), Ok(0));
+        assert_eq!(r.total_bytes(), 4);
+
+        // Covering the rest reclaims the remaining entry.
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 8, 5), Ok(4));
+        assert_eq!(r.total_bytes(), 0);
+        assert!(r.received.is_empty());
+    }
+
+    #[test]
+    fn released_prefix_replay_is_a_duplicate_but_unreleased_conflict_fails() {
+        let mut r = SessionRuntime::new(SessionId(1), lim(), 0).unwrap();
+        r.open_stream(StreamId(1), 0).unwrap();
+        r.receive(rec(0, b"abcd"), 1).unwrap();
+        r.receive(rec(4, b"efgh"), 2).unwrap();
+        assert_eq!(r.pop_receive(3).unwrap().unwrap().data, b"abcd");
+        assert_eq!(r.pop_receive(3).unwrap().unwrap().data, b"efgh");
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 4, 4), Ok(4));
+        assert_eq!(r.total_bytes(), 4);
+
+        // Exact replay inside the released prefix: idempotent duplicate, no
+        // second delivery.
+        assert_eq!(r.receive(rec(0, b"abcd"), 5), Ok(()));
+        assert_eq!(duplicate_dedup_events(&r), 1);
+        assert_eq!(r.pop_receive(5).unwrap(), None);
+
+        // Same offset with different content inside the released prefix is a
+        // documented duplicate (payload was reclaimed, conflict undetectable).
+        assert_eq!(r.receive(rec(0, b"XXXX"), 6), Ok(()));
+        assert_eq!(duplicate_dedup_events(&r), 2);
+        assert_eq!(r.pop_receive(6).unwrap(), None);
+        assert_eq!(r.total_bytes(), 4);
+
+        // The unreleased prefix keeps exact dedup and conflict detection.
+        assert_eq!(r.receive(rec(4, b"efgh"), 7), Ok(()));
+        assert_eq!(duplicate_dedup_events(&r), 3);
+        assert_eq!(
+            r.receive(rec(4, b"ZZZZ"), 8),
+            Err(RuntimeError::Protocol),
+            "unreleased prefix conflict still fails closed"
+        );
+        assert_eq!(r.pop_receive(8).unwrap(), None);
+    }
+
+    #[test]
+    fn release_confirmed_send_reclaims_confirmed_budget_and_is_idempotent() {
+        let mut r = SessionRuntime::new(
+            SessionId(1),
+            RuntimeLimits {
+                max_total_bytes: 8,
+                max_queue_bytes: 1024,
+                max_session_window: 1024,
+                max_stream_window: 1024,
+                ..lim()
+            },
+            0,
+        )
+        .unwrap();
+        r.open_stream(StreamId(1), 0).unwrap();
+        assert_eq!(r.queue_send(StreamId(1), b"abcd", 1), Ok(0));
+        r.pop_send(1).unwrap();
+        assert_eq!(r.queue_send(StreamId(1), b"efgh", 2), Ok(4));
+        r.pop_send(2).unwrap();
+        assert_eq!(r.total_bytes(), 8);
+        assert_eq!(
+            r.queue_send(StreamId(1), b"ijkl", 3),
+            Err(RuntimeError::TotalLimit),
+            "the byte budget is exhausted before any release"
+        );
+
+        r.delivery_ack(StreamId(1), 0, 4, 3).unwrap();
+        assert_eq!(r.release_confirmed_send(StreamId(1), 4), Ok(4));
+        assert_eq!(r.total_bytes(), 4);
+        // Repeating with no new confirmation reclaims nothing.
+        assert_eq!(r.release_confirmed_send(StreamId(1), 5), Ok(0));
+        assert_eq!(r.total_bytes(), 4);
+
+        // The released budget lets a new record cross the old ceiling.
+        assert_eq!(r.queue_send(StreamId(1), b"ijkl", 6), Ok(8));
+        assert_eq!(r.total_bytes(), 8);
+        r.pop_send(7).unwrap();
+
+        // Only the increment since the last release is reclaimed.
+        r.delivery_ack(StreamId(1), 4, 4, 8).unwrap();
+        assert_eq!(r.release_confirmed_send(StreamId(1), 9), Ok(4));
+        assert_eq!(r.total_bytes(), 4);
+
+        assert_eq!(
+            r.release_confirmed_send(StreamId(9), 10),
+            Err(RuntimeError::UnknownStream)
+        );
+        assert_eq!(
+            r.release_confirmed_send(StreamId(MAX_RUNTIME_STREAM_ID + 1), 10),
+            Err(RuntimeError::InvalidStreamId)
+        );
+    }
+
+    #[test]
+    fn receive_release_lets_receive_cross_a_small_total_byte_budget() {
+        let mut r = SessionRuntime::new(
+            SessionId(1),
+            RuntimeLimits {
+                max_total_bytes: 8,
+                ..lim()
+            },
+            0,
+        )
+        .unwrap();
+        r.open_stream(StreamId(1), 0).unwrap();
+        r.receive(rec(0, b"abcd"), 1).unwrap();
+        r.receive(rec(4, b"efgh"), 2).unwrap();
+        assert_eq!(r.total_bytes(), 8);
+        assert_eq!(
+            r.receive(rec(8, b"ijkl"), 3),
+            Err(RuntimeError::TotalLimit),
+            "the byte budget is exhausted before any release"
+        );
+
+        assert_eq!(r.pop_receive(4).unwrap().unwrap().data, b"abcd");
+        assert_eq!(r.pop_receive(4).unwrap().unwrap().data, b"efgh");
+        assert_eq!(r.release_confirmed_prefix(StreamId(1), 8, 5), Ok(8));
+        assert_eq!(r.total_bytes(), 0);
+
+        // The released budget lets the next receive cross the old ceiling.
+        assert_eq!(r.receive(rec(8, b"ijkl"), 6), Ok(()));
+        assert_eq!(r.total_bytes(), 4);
+    }
+
+    #[test]
+    fn event_ring_drops_the_oldest_and_keeps_seq_monotonic() {
+        let mut r = SessionRuntime::new(SessionId(1), lim(), 0).unwrap();
+        r.open_stream(StreamId(1), 0).unwrap();
+        let mut now = 0u64;
+        for i in 0..1100u64 {
+            now += 1;
+            r.queue_send(StreamId(1), &[7u8], now).unwrap();
+            r.pop_send(now).unwrap();
+            r.delivery_ack(StreamId(1), i, 1, now).unwrap();
+        }
+        // session_opened + stream_opened + 4 events per iteration
+        // (data_queued, ack_released, resumed, delivery_ack).
+        let emitted: u64 = 2 + 4 * 1100;
+        assert_eq!(r.events().count(), EVENT_HISTORY_CAP);
+        assert_eq!(r.events_dropped(), emitted - EVENT_HISTORY_CAP as u64);
+
+        let seqs: Vec<u64> = r.observable_events().map(|e| e.seq).collect();
+        assert_eq!(seqs.len(), EVENT_HISTORY_CAP);
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(seqs.first().copied(), Some(r.events_dropped()));
+        let last = *r.events().last().unwrap();
+        assert_eq!(last.seq, emitted - 1);
+        assert_eq!(last.kind, RuntimeEventKind::DeliveryAck);
+
+        // events_dropped is a lifetime counter: terminalization keeps it and
+        // the ring stays bounded.
+        r.cancel(now + 1).unwrap();
+        assert_eq!(r.events().count(), EVENT_HISTORY_CAP);
+        assert_eq!(r.events_dropped(), emitted + 1 - EVENT_HISTORY_CAP as u64);
+        assert_eq!(r.events().last().unwrap().kind, RuntimeEventKind::Error);
     }
 }
