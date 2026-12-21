@@ -1,11 +1,33 @@
 #!/usr/bin/env python3
 """Deterministic harmless process/FD/listener and validator regressions."""
-import importlib.util, json, os, pathlib, signal, socket, subprocess, sys, tempfile, textwrap, time
+import ctypes, importlib.util, json, os, pathlib, signal, socket, subprocess, sys, tempfile, textwrap, time
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 SAMPLER=ROOT/"scripts/bench/process-resource-sampler.py"
 VALIDATOR=ROOT/"scripts/bench/validate-process-resource.py"
 
 def run(*args, check=True): return subprocess.run(args, text=True, capture_output=True, check=check)
+
+# Adopt the two deliberate setsid escapees after the sampler exits. PID 1
+# need not reap orphans in a container. Keep the sampler's cleanup verdict
+# independent: only the test owns and reaps these helpers after validation.
+PR_SET_CHILD_SUBREAPER = 36
+if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
+    raise OSError(ctypes.get_errno(), "cannot adopt fixture descendants")
+
+def reap_fixture(pidfile):
+    pid = int(pidfile.read_text())
+    assert pid > 1
+    # Require a running, adopted child before signalling this exact PID.
+    assert os.waitpid(pid, os.WNOHANG) == (0, 0), "fixture exited before cleanup"
+    os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        child, status = os.waitpid(pid, os.WNOHANG)
+        if child == pid:
+            assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"fixture {pid} was not reaped")
 
 # Guaranteed-missing PID: every /proc read must fail without changing the
 # caller-visible return shape or inventing zero-valued metrics.
@@ -86,8 +108,8 @@ with tempfile.TemporaryDirectory() as td_raw:
     esc.write_text(
         "import os,socket,subprocess,sys,time\n"
         "port=int(sys.argv[1]); ready=sys.argv[2]; pidf=sys.argv[3]\n"
-        "code='import os,socket,sys,time; os.setsid(); s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"127.0.0.1\",int(sys.argv[1]))); s.listen(); open(sys.argv[2],\"w\").write(\"r\"); open(sys.argv[3],\"w\").write(str(os.getpid())); time.sleep(30)'\n"
-        "subprocess.Popen([sys.executable,'-c',code,str(port),ready,pidf])\n"
+        "code='import os,socket,sys,time; os.setsid(); s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"127.0.0.1\",int(sys.argv[1]))); s.listen(); open(sys.argv[3],\"w\").write(str(os.getpid())); open(sys.argv[2],\"w\").write(\"r\"); time.sleep(30)'\n"
+        "subprocess.Popen([sys.executable,'-c',code,str(port),ready,pidf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
         "# Happens-before: wait for the escaped descendant to bind+signal ready\n"
         "# before exiting, so the sampler cannot certify cleanup first.\n"
         "deadline=time.monotonic()+10\n"
@@ -97,44 +119,24 @@ with tempfile.TemporaryDirectory() as td_raw:
     )
     probe=socket.socket(); probe.bind(('127.0.0.1',0)); esc_port=probe.getsockname()[1]; probe.close()
     cp=run(sys.executable,str(SAMPLER),'--experiment-id','fixture.escaped-descendant','--implementation','fixture','--role','server','--identity','binary:fixture-v1','--application-bytes','0','--owned-port',str(esc_port),'--interval-ms','10','--max-seconds','2','--output',str(esc_json),'--',sys.executable,str(esc),str(esc_port),str(esc_ready),str(esc_pid),check=False)
-    assert cp.returncode != 0, 'sampler must fail nonzero when cleanup unproven'
-    # Wait for the escaped descendant to bind the owned listener before
-    # asserting terminal cleanup — deterministic readiness handshake, not
-    # scheduler luck.
-    for _ in range(200):
-        if esc_ready.exists():
-            break
-        time.sleep(0.01)
-    assert esc_ready.exists(), "escaped descendant did not bind listener"
     try:
-        # Readiness: the escaped owner demonstrably bound the listener before
-        # the sampler finished — the marker was written by the escaped child.
+        assert cp.returncode != 0, 'sampler must fail nonzero when cleanup unproven'
         assert esc_ready.exists(), "escaped TCP listener signalled bound"
         e=json.loads(esc_json.read_text())
         assert e['cleanup']['process_group_empty'] is True, e['cleanup']
         assert e['cleanup']['owned_sockets_after_exit'] is None, e['cleanup']
         assert e['cleanup']['complete'] is False, e['cleanup']
     finally:
-        # Bounded reaping even if an assertion fails — verify /proc/<pid> gone.
         if esc_pid.exists():
-            try:
-                pid = int(esc_pid.read_text().strip())
-                os.kill(pid, signal.SIGKILL)
-                for _ in range(100):
-                    if not pathlib.Path(f"/proc/{pid}").exists():
-                        break
-                    time.sleep(0.01)
-                assert not pathlib.Path(f"/proc/{pid}").exists(), f"escaped helper {pid} still alive"
-            except (OSError, ValueError):
-                pass
+            reap_fixture(esc_pid)
     # H-R9-083: a setsid-escaped descendant holding a bound UDP socket on the
     # owned port must also keep cleanup incomplete (UDP has no LISTEN state).
     escu=td/"escu.py"; escu_ready=td/"escu.ready"; escu_json=td/"escu.json"; escu_pid=td/"escu.pid"
     escu.write_text(
         "import os,socket,subprocess,sys,time\n"
         "port=int(sys.argv[1]); ready=sys.argv[2]; pidf=sys.argv[3]\n"
-        "code='import os,socket,sys,time; os.setsid(); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((\"127.0.0.1\",int(sys.argv[1]))); open(sys.argv[2],\"w\").write(\"r\"); open(sys.argv[3],\"w\").write(str(os.getpid())); time.sleep(30)'\n"
-        "subprocess.Popen([sys.executable,'-c',code,str(port),ready,pidf])\n"
+        "code='import os,socket,sys,time; os.setsid(); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((\"127.0.0.1\",int(sys.argv[1]))); open(sys.argv[3],\"w\").write(str(os.getpid())); open(sys.argv[2],\"w\").write(\"r\"); time.sleep(30)'\n"
+        "subprocess.Popen([sys.executable,'-c',code,str(port),ready,pidf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
         "deadline=time.monotonic()+10\n"
         "while not os.path.exists(ready) and time.monotonic()<deadline:\n"
         "    time.sleep(0.02)\n"
@@ -142,13 +144,8 @@ with tempfile.TemporaryDirectory() as td_raw:
     )
     probe=socket.socket(); probe.bind(('127.0.0.1',0)); escu_port=probe.getsockname()[1]; probe.close()
     cp=run(sys.executable,str(SAMPLER),'--experiment-id','fixture.escaped-udp','--implementation','fixture','--role','server','--identity','binary:fixture-v1','--application-bytes','0','--owned-port',str(escu_port),'--interval-ms','10','--max-seconds','2','--output',str(escu_json),'--',sys.executable,str(escu),str(escu_port),str(escu_ready),str(escu_pid),check=False)
-    assert cp.returncode != 0, 'sampler must fail nonzero when cleanup unproven'
-    for _ in range(200):
-        if escu_ready.exists():
-            break
-        time.sleep(0.01)
-    assert escu_ready.exists(), "escaped UDP descendant did not bind"
     try:
+        assert cp.returncode != 0, 'sampler must fail nonzero when cleanup unproven'
         assert escu_ready.exists(), "escaped UDP socket signalled bound"
         eu=json.loads(escu_json.read_text())
         assert eu['cleanup']['process_group_empty'] is True, eu['cleanup']
@@ -156,16 +153,7 @@ with tempfile.TemporaryDirectory() as td_raw:
         assert eu['cleanup']['complete'] is False, eu['cleanup']
     finally:
         if escu_pid.exists():
-            try:
-                pid = int(escu_pid.read_text().strip())
-                os.kill(pid, signal.SIGKILL)
-                for _ in range(100):
-                    if not pathlib.Path(f"/proc/{pid}").exists():
-                        break
-                    time.sleep(0.01)
-                assert not pathlib.Path(f"/proc/{pid}").exists(), f"escaped UDP helper {pid} still alive"
-            except (OSError, ValueError):
-                pass
+            reap_fixture(escu_pid)
     # H-R9-083: a partial terminal /proc observation (a required table
     # unreadable, or an unparseable row) must yield unknown — never absent.
     netdir=td/"procnet"; netdir.mkdir()

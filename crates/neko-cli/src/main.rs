@@ -1096,6 +1096,14 @@ fn server(args: &[String]) {
 pub(crate) const PERIODIC_BYTES_MAX: usize =
     neko_crypto::MAX_UNRELIABLE_DATAGRAM - neko_session::PROCESS_DATA_HEADER_LEN;
 const _: () = assert!(PERIODIC_BYTES_MAX == 1170);
+fn bind_udp_for_peer(target: SocketAddr) -> UdpSocket {
+    let local = match target.ip() {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+    };
+    UdpSocket::bind(local).unwrap_or_else(|_| fail("UDP socket family unavailable"))
+}
+
 fn client(args: &[String]) {
     measurement::emit_marker();
     let (t, _p, max, d) = common(args);
@@ -1155,11 +1163,7 @@ fn client(args: &[String]) {
             .unwrap_or_else(|_| fail("data admission denied"));
         Some((s, session))
     } else {
-        let local = match target.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let u = UdpSocket::bind(local).unwrap_or_else(|_| fail("UDP socket family unavailable"));
+        let u = bind_udp_for_peer(target);
         // #1 fix: every wait on this socket is bounded by the session
         // deadline with a 100ms poll granularity (the established pattern
         // elsewhere in this file), so a lost response surfaces the
@@ -2475,8 +2479,10 @@ fn failover_server(args: &[String]) {
                                 // operation-wide budget must persist across
                                 // valid Carrier feedback.
                                 if malformed_budget_test {
-                                    udp.send_to(b"malformed", peer).unwrap();
-                                    udp.send_to(b"malformed", peer).unwrap();
+                                    udp.send_to(b"malformed", peer)
+                                        .unwrap_or_else(|_| fail("UDP send failed"));
+                                    udp.send_to(b"malformed", peer)
+                                        .unwrap_or_else(|_| fail("UDP send failed"));
                                     if let Some(pack) = pending_p3_carrier_ack.take() {
                                         let fail_ack = args.iter().any(|a| a == "--fail-r9-ack");
                                         let ev = match if fail_ack {
@@ -2492,7 +2498,8 @@ fn failover_server(args: &[String]) {
                                         emit_diagnostic(args, "server", ev, 0, "");
                                     }
                                 }
-                                udp.send_to(&ack, peer).unwrap();
+                                udp.send_to(&ack, peer)
+                                    .unwrap_or_else(|_| fail("UDP send failed"));
                                 udp_replies += 1;
                                 emit_diagnostic(
                                     args,
@@ -2520,7 +2527,8 @@ fn failover_server(args: &[String]) {
                                 // record-1's confirmation arrives before
                                 // record-0's (reversed order).
                                 if let Some(deferred) = pending_reversed_ack.take() {
-                                    udp.send_to(&deferred, peer).unwrap();
+                                    udp.send_to(&deferred, peer)
+                                        .unwrap_or_else(|_| fail("UDP send failed"));
                                     udp_replies += 1;
                                     emit_diagnostic(
                                         args,
@@ -2531,7 +2539,8 @@ fn failover_server(args: &[String]) {
                                     );
                                 }
                                 if malformed_budget_test {
-                                    udp.send_to(b"malformed", peer).unwrap();
+                                    udp.send_to(b"malformed", peer)
+                                        .unwrap_or_else(|_| fail("UDP send failed"));
                                 }
                             } else {
                                 emit_diagnostic(
@@ -2545,7 +2554,8 @@ fn failover_server(args: &[String]) {
                                     .iter()
                                     .any(|arg| arg == "--send-malformed-after-cessation")
                                 {
-                                    udp.send_to(b"malformed", peer).unwrap();
+                                    udp.send_to(b"malformed", peer)
+                                        .unwrap_or_else(|_| fail("UDP send failed"));
                                 }
                             }
                             if let Some(delivered) = runtime.pop_receive(2).unwrap() {
@@ -2702,7 +2712,8 @@ fn failover_server(args: &[String]) {
                     if readiness_response_bytes > READINESS_FRAME_MAX * READINESS_PROBES as usize {
                         fail("readiness responder byte bound exceeded")
                     }
-                    write_frame(&mut stream, &encrypted).unwrap();
+                    write_frame(&mut stream, &encrypted)
+                        .unwrap_or_else(|_| fail("TCP response send failed"));
                     emit_diagnostic(
                         args,
                         "server",
@@ -2721,48 +2732,18 @@ fn failover_server(args: &[String]) {
                 println!(
                     "carrier_event name=tcp_resource_admitted session=7001 target_path=2 generation=1 delivery_epoch=1 final_challenge=3 source=runtime_limits"
                 );
-                // H-R9-016: derive the expected TCP replay count from the same
-                // ownership partition the client uses — reliable-UDP-owned
-                // records (records[0..2] under --reliable-udp) plus the
-                // reserved final record under recovery/migration-back are NOT
-                // replayed over TCP. This reconciles the server's expected
-                // TCP Data count with the client's actual send count.
+                // The server cannot infer which UDP DeliveryAcks arrived
+                // from its own send count. The first authenticated TCP offset
+                // may include an earlier unconfirmed prefix. Consume through
+                // the fixed end of the replay range, never beyond it.
                 let reliable_udp = args.iter().any(|a| a == "--reliable-udp");
-                let uncertain_start = if reliable_udp { 2 } else { 1 };
-                let uncertain_end = if recovery_enabled {
-                    count.saturating_sub(1)
-                } else {
-                    count
-                };
-                // R-MBOX-ROOTLESS-LOSS / H-I4-121 / H-I4-122 / H-I4-123:
-                // under --drop-post-auth-delivery-acks the server withheld
-                // the authenticated Session DeliveryAck for every
-                // application record, so the client's bounded-timeout
-                // continuation retains every record that was outstanding in
-                // the Session-DeliveryAck await set as uncertain ownership
-                // for TCP replay. That set is derived from the same
-                // committed logical ownership partition as the uncertain
-                // range: without --reliable-udp exactly one record (record 0)
-                // is DeliveryAck-awaited; with --reliable-udp the first two
-                // logical records are reliable-owned and both are
-                // DeliveryAck-awaited (H-I4-123: do not assume exactly one
-                // retained record). The server's expected TCP Data count
-                // must equal that retained width plus the ordinary uncertain
-                // width; SessionRuntime's exact-duplicate dedup keeps
-                // already-delivered bytes single-counted.
-                let delivery_ack_awaited = if reliable_udp {
-                    count.min(2)
-                } else {
-                    count.min(1)
-                };
-                let post_auth_ack_withhold_replay = if drop_post_auth_delivery_acks {
-                    delivery_ack_awaited
-                } else {
-                    0
-                };
-                let tcp_records =
-                    uncertain_end.saturating_sub(uncertain_start) + post_auth_ack_withhold_replay;
-                for _ in 0..tcp_records {
+                let udp_prefix = if reliable_udp { 2 } else { 1 };
+                let replay_end = count.saturating_sub(usize::from(recovery_enabled));
+                let mut next = None;
+                let mut need_replay = replay_end > udp_prefix
+                    || drop_post_auth_delivery_acks
+                    || app.len() < replay_end * bytes;
+                while need_replay {
                     bound_stream_to_deadline(&stream, experiment_deadline, None)
                         .unwrap_or_else(|_| fail("TCP data deadline elapsed"));
                     let ciphertext = read_frame(&mut stream, PROCESS_FRAME_MAX)
@@ -2770,54 +2751,69 @@ fn failover_server(args: &[String]) {
                     let plain = ss
                         .open(&ciphertext)
                         .unwrap_or_else(|_| fail("unauthenticated TCP data"));
-                    if let Ok(ProcessMessage::Data { session, record }) =
+                    let Ok(ProcessMessage::Data { session, record }) =
                         ProcessMessage::decode(&plain)
+                    else {
+                        fail("unexpected TCP replay message")
+                    };
+                    let stream_id = record.stream;
+                    let offset = record.offset;
+                    let len = record.data.len();
+                    let index = usize::try_from(offset / bytes as u64)
+                        .unwrap_or_else(|_| fail("TCP replay offset overflow"));
+                    if session != SessionId(7001)
+                        || stream_id != StreamId(1)
+                        || len != bytes
+                        || !offset.is_multiple_of(bytes as u64)
+                        || index >= replay_end
+                        || next.map_or(index > udp_prefix, |expected| index != expected)
                     {
-                        let stream_id = record.stream;
-                        let offset = record.offset;
-                        let len = record.data.len();
-                        if session == SessionId(7001)
-                            && runtime
-                                .receive(
-                                    InboundRecord {
-                                        stream: stream_id,
-                                        offset,
-                                        data: record.data,
-                                    },
-                                    2,
-                                )
-                                .is_ok()
-                        {
-                            if tcp_delivery_delay_ms > 0 {
-                                std::thread::sleep(Duration::from_millis(tcp_delivery_delay_ms));
-                            }
-                            let logical = ProcessMessage::DeliveryAck {
-                                session,
+                        fail("unexpected TCP replay range")
+                    }
+                    runtime
+                        .receive(
+                            InboundRecord {
                                 stream: stream_id,
                                 offset,
-                                len,
-                            }
-                            .encode()
-                            .unwrap();
-                            let encrypted = ss.seal(&logical).unwrap();
-                            write_frame(&mut stream, &encrypted).unwrap();
-                            emit_diagnostic(
-                                args,
-                                "server",
-                                "tcp_delivery_ack_sent",
-                                offset as usize / bytes.max(1),
-                                &format!(
-                                    ",\"ciphertext_bytes\":{},\"stream\":{},\"offset\":{}",
-                                    encrypted.len(),
-                                    stream_id.0,
-                                    offset
-                                ),
-                            );
-                            if let Some(delivered) = runtime.pop_receive(3).unwrap() {
-                                app.extend_from_slice(&delivered.data);
-                            }
-                        }
+                                data: record.data,
+                            },
+                            2,
+                        )
+                        .unwrap_or_else(|_| fail("TCP replay delivery rejected"));
+                    next = Some(index + 1);
+                    need_replay = index + 1 < replay_end;
+                    if tcp_delivery_delay_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(tcp_delivery_delay_ms));
                     }
+                    let logical = ProcessMessage::DeliveryAck {
+                        session,
+                        stream: stream_id,
+                        offset,
+                        len,
+                    }
+                    .encode()
+                    .unwrap();
+                    let encrypted = ss.seal(&logical).unwrap();
+                    write_frame(&mut stream, &encrypted)
+                        .unwrap_or_else(|_| fail("TCP response send failed"));
+                    emit_diagnostic(
+                        args,
+                        "server",
+                        "tcp_delivery_ack_sent",
+                        offset as usize / bytes.max(1),
+                        &format!(
+                            ",\"ciphertext_bytes\":{},\"stream\":{},\"offset\":{}",
+                            encrypted.len(),
+                            stream_id.0,
+                            offset
+                        ),
+                    );
+                    if let Some(delivered) = runtime.pop_receive(3).unwrap() {
+                        app.extend_from_slice(&delivered.data);
+                    }
+                }
+                if app.len() != replay_end * bytes {
+                    fail("incomplete delivery at TCP replay boundary")
                 }
                 println!("carrier_event name=tcp_resumed session=7001 generation=1");
                 if recovery_enabled {
@@ -2859,7 +2855,8 @@ fn failover_server(args: &[String]) {
                             .encode()
                             .unwrap();
                             let sealed = udp_session.seal_unreliable(&response).unwrap();
-                            udp.send_to(&sealed, source).unwrap();
+                            udp.send_to(&sealed, source)
+                                .unwrap_or_else(|_| fail("UDP send failed"));
                             emit_diagnostic(
                                 args,
                                 "server",
@@ -3056,7 +3053,8 @@ fn failover_server(args: &[String]) {
                                 let suppress_dack = args.iter().any(|a| a == "--suppress-r9-dack");
                                 if !suppress_dack {
                                     let sealed_ack = udp_session.seal_unreliable(&ack).unwrap();
-                                    udp.send_to(&sealed_ack, post_source).unwrap();
+                                    udp.send_to(&sealed_ack, post_source)
+                                        .unwrap_or_else(|_| fail("UDP send failed"));
                                     emit_diagnostic(
                                         args,
                                         "server",
@@ -3188,6 +3186,9 @@ fn failover_server(args: &[String]) {
                     );
                     fail("migration-back terminal milestone missing")
                 }
+                if app.len() != count * bytes {
+                    fail("incomplete failover delivery")
+                }
                 let mode = if drop_post_auth_delivery_acks {
                     "post_auth_session_delivery_ack_blackhole"
                 } else if cease_udp_replies_after.is_some() {
@@ -3223,6 +3224,316 @@ fn failover_server(args: &[String]) {
     diag.timeout(args);
     fail("failover timeout")
 }
+
+struct ResumeConnection {
+    tcp: TcpStream,
+    session: neko_crypto::SecureSession,
+    connect_started: Instant,
+    connected: Instant,
+    negotiated: Instant,
+    authenticated: Instant,
+}
+
+// Both cold and warm paths bound TCP setup independently of UDP health. A peer
+// accepting TCP without finishing negotiation must never park the client.
+fn connect_resume(
+    target: SocketAddr,
+    deadline: Instant,
+    id: &LocalIdentity,
+    server_key: &[u8],
+) -> Result<ResumeConnection, &'static str> {
+    let connect_started = Instant::now();
+    let remaining = deadline
+        .checked_duration_since(connect_started)
+        .ok_or("TCP resume deadline elapsed")?;
+    let mut tcp =
+        TcpStream::connect_timeout(&target, remaining).map_err(|_| "TCP resume connect failed")?;
+    let connected = Instant::now();
+    let mut negotiation = VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS)
+        .map_err(|_| "TCP negotiation setup failed")?;
+    let hello = negotiation.client_hello().map_err(|_| "TCP hello failed")?;
+    let mut exchange = |request: &[u8], limit| {
+        bound_stream_to_deadline(&tcp, deadline, None)
+            .map_err(|_| "TCP resume deadline elapsed")?;
+        write_frame(&mut tcp, request).map_err(|_| "TCP resume send failed")?;
+        let mut reader = framed::FramedReader::new(limit);
+        // Recompute the socket timeout on each partial read.
+        match reader.read_until(&mut DeadlineReader(&mut tcp, deadline), deadline) {
+            Ok(framed::FrameRead::Complete(response)) => Ok(response),
+            Ok(framed::FrameRead::Deadline) => Err("TCP resume deadline elapsed"),
+            _ => Err("TCP resume frame failed"),
+        }
+    };
+    let selection = exchange(&hello, MAX_NEGOTIATION_FRAME)?;
+    negotiation
+        .client_accept_response(&selection)
+        .map_err(|_| "TCP negotiation rejected")?;
+    let negotiated = Instant::now();
+    let binding = negotiation
+        .authenticated_binding()
+        .map_err(|_| "TCP negotiation binding failed")?;
+    let mut hs = InitiatorHandshake::with_resume_negotiation_binding(
+        id,
+        server_key,
+        b"failover",
+        DOMAIN,
+        &failover_binding(7001, 1, 10_000),
+        binding.as_bytes(),
+    )
+    .map_err(|_| "TCP resume setup failed")?;
+    let first = hs
+        .first_message()
+        .map_err(|_| "TCP resume handshake failed")?;
+    let response = exchange(&first, 1024)?;
+    let session = hs
+        .finish(&response, context(2))
+        .map_err(|_| "TCP resume authentication failed")?;
+    let authenticated = Instant::now();
+    negotiation
+        .admit_data()
+        .map_err(|_| "TCP resume admission failed")?;
+    Ok(ResumeConnection {
+        tcp,
+        session,
+        connect_started,
+        connected,
+        negotiated,
+        authenticated,
+    })
+}
+
+struct DeadlineReader<'a>(&'a mut TcpStream, Instant);
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        bound_stream_to_deadline(self.0, self.1, None)?;
+        self.0.read(buf)
+    }
+}
+
+/// A server whose pre-progress pre-auth admission expired retires the UDP
+/// secure session together with its ResumeGuard (`udp_preprogress_expired`),
+/// so a later TCP resume gets no answer at all. The pinned contract is that
+/// only a fresh handshake re-establishes a resumable session, so a rejected
+/// resume recovers here instead of ending the operation: re-negotiate and
+/// re-authenticate over UDP inside a bounded budget, re-deliver the
+/// UDP-owned records the Session ledger has not confirmed, and hand control
+/// back so the caller can resume against the guard that handshake created.
+/// Returns how many records this recovery confirmed, or a typed reason.
+#[allow(clippy::too_many_arguments)]
+fn fresh_udp_handshake_recovery(
+    args: &[String],
+    socket: &UdpSocket,
+    target: SocketAddr,
+    id: &LocalIdentity,
+    server_key: &[u8],
+    delivery: &mut SessionRuntime,
+    failover: &mut FailoverController,
+    records: &[OutboundRecord],
+    udp_owned: usize,
+    count: usize,
+    budget: Duration,
+) -> Result<usize, &'static str> {
+    let deadline = Instant::now() + budget;
+    let exchange = |request: &[u8], limit: usize| -> Result<Vec<u8>, &'static str> {
+        let mut buf = [0u8; 65536];
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("fresh handshake deadline elapsed");
+            }
+            socket
+                .send_to(request, target)
+                .map_err(|_| "fresh handshake send failed")?;
+            socket
+                .set_read_timeout(Some((deadline - now).min(Duration::from_millis(100))))
+                .map_err(|_| "fresh handshake receive failed")?;
+            match socket.recv_from(&mut buf) {
+                Ok((n, peer)) if peer == target && n <= limit => return Ok(buf[..n].to_vec()),
+                Ok(_) => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                Err(_) => return Err("fresh handshake receive failed"),
+            }
+        }
+    };
+    let mut negotiation = VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS)
+        .map_err(|_| "fresh negotiation setup failed")?;
+    let hello = negotiation
+        .client_hello()
+        .map_err(|_| "fresh negotiation hello failed")?;
+    emit_diagnostic(args, "client", "fresh_handshake_started", 0, "");
+    let selection = exchange(&hello, MAX_NEGOTIATION_FRAME)?;
+    negotiation
+        .client_accept_response(&selection)
+        .map_err(|_| "fresh negotiation rejected")?;
+    let binding = negotiation
+        .authenticated_binding()
+        .map_err(|_| "fresh negotiation binding failed")?;
+    let mut hs = InitiatorHandshake::new_with_prologue_binding(
+        id,
+        server_key,
+        b"failover",
+        DOMAIN,
+        binding.as_bytes(),
+    )
+    .map_err(|_| "fresh handshake setup failed")?;
+    let first = hs
+        .first_message()
+        .map_err(|_| "fresh handshake first message failed")?;
+    let response = exchange(&first, 1024)?;
+    let mut us = hs
+        .finish(&response, context(1))
+        .map_err(|_| "fresh handshake authentication failed")?;
+    emit_diagnostic(args, "client", "udp_fresh_authenticated", 0, "");
+    let watermark = delivery.confirmed_watermark(StreamId(1));
+    let pending: Vec<OutboundRecord> = records
+        .iter()
+        .take(udp_owned)
+        .filter(|record| record.offset >= watermark)
+        .cloned()
+        .collect();
+    let mut recovered = 0usize;
+    for record in &pending {
+        let logical = ProcessMessage::Data {
+            session: SessionId(7001),
+            record: record.clone(),
+        }
+        .encode()
+        .map_err(|_| "fresh recovery encode failed")?;
+        let encrypted = us
+            .seal_unreliable(&logical)
+            .map_err(|_| "fresh recovery seal failed")?;
+        socket
+            .send_to(&encrypted, target)
+            .map_err(|_| "fresh recovery send failed")?;
+        emit_diagnostic(
+            args,
+            "client",
+            "fresh_handshake_record_sent",
+            recovered,
+            &format!(
+                ",\"stream\":{},\"offset\":{},\"len\":{}",
+                record.stream.0,
+                record.offset,
+                record.data.len()
+            ),
+        );
+        let mut outstanding = vec![record.clone()];
+        let mut malformed = 0usize;
+        let mut confirmed_acks = std::collections::BTreeSet::new();
+        let mut ignored = |_reason: &'static str| {};
+        let ack = recv_udp_delivery_ack(
+            socket,
+            target,
+            &mut us,
+            &mut outstanding,
+            &selection,
+            &response,
+            deadline,
+            &mut ignored,
+            None,
+            &mut malformed,
+            Instant::now(),
+            &mut confirmed_acks,
+        )?;
+        let UdpAcknowledgement::Session { record, .. } = ack else {
+            return Err("fresh recovery unexpected acknowledgement");
+        };
+        delivery
+            .delivery_ack(
+                record.stream,
+                record.offset,
+                record.data.len(),
+                count as u64 + 6,
+            )
+            .map_err(|_| "fresh recovery delivery ack rejected")?;
+        // The replay set must not also carry a record UDP has now confirmed.
+        match failover.confirm(DataId(record.offset)) {
+            Ok(()) | Err(neko_carrier::FailoverError::NotFound) => {}
+            Err(_) => return Err("fresh recovery could not retire the replayed record"),
+        }
+        recovered += 1;
+        emit_diagnostic(
+            args,
+            "client",
+            "fresh_handshake_delivery_ack_validated",
+            recovered,
+            &format!(
+                ",\"stream\":{},\"offset\":{},\"len\":{}",
+                record.stream.0,
+                record.offset,
+                record.data.len()
+            ),
+        );
+    }
+    if recovered != pending.len() {
+        return Err("fresh recovery incomplete");
+    }
+    Ok(recovered)
+}
+
+/// Resume over TCP, or recover from a rejected resume with a fresh handshake
+/// and then resume against the guard that handshake created.
+#[allow(clippy::too_many_arguments)]
+fn resume_or_fresh_handshake(
+    args: &[String],
+    tcp_target: SocketAddr,
+    target: SocketAddr,
+    socket: &UdpSocket,
+    phase_budget: Duration,
+    id: &LocalIdentity,
+    server_key: &[u8],
+    delivery: &mut SessionRuntime,
+    failover: &mut FailoverController,
+    records: &[OutboundRecord],
+    udp_owned: usize,
+    count: usize,
+    logical_confirmations: &mut u64,
+) -> ResumeConnection {
+    let reason = match connect_resume(tcp_target, Instant::now() + phase_budget, id, server_key) {
+        Ok(connection) => return connection,
+        Err(reason) => reason,
+    };
+    emit_diagnostic(
+        args,
+        "client",
+        "tcp_resume_rejected",
+        0,
+        &format!(",\"reason\":\"{reason}\""),
+    );
+    match fresh_udp_handshake_recovery(
+        args,
+        socket,
+        target,
+        id,
+        server_key,
+        delivery,
+        failover,
+        records,
+        udp_owned,
+        count,
+        phase_budget,
+    ) {
+        Ok(recovered) => {
+            *logical_confirmations += recovered as u64;
+            emit_diagnostic(
+                args,
+                "client",
+                "fresh_handshake_recovery",
+                0,
+                &format!(",\"recovered_records\":{recovered}"),
+            );
+        }
+        Err(recovery) => fail(&format!(
+            "TCP resume failed ({reason}); fresh handshake recovery failed: {recovery}"
+        )),
+    }
+    connect_resume(tcp_target, Instant::now() + phase_budget, id, server_key)
+        .unwrap_or_else(|again| fail(&format!("TCP resume failed after fresh handshake: {again}")))
+}
+
 fn failover_client(args: &[String]) {
     measurement::emit_marker();
     let experiment_origin = Instant::now();
@@ -3267,9 +3578,16 @@ fn failover_client(args: &[String]) {
     if first_data_delay_ms > 2000 {
         fail("first data delay outside 0-2000 ms")
     }
-    let target = format!("{addr}:{up}")
-        .parse::<SocketAddr>()
+    // Keep the bracketed IPv6 syntax accepted by the old socket parser.
+    // A bare IPv6 literal is also valid here because the ports are separate.
+    let target = addr
+        .parse::<IpAddr>()
+        .map(|ip| SocketAddr::new(ip, up))
+        .or_else(|_| format!("{addr}:{up}").parse::<SocketAddr>())
         .unwrap_or_else(|_| fail("bad UDP target"));
+    let mut tcp_target = target;
+    tcp_target.set_port(tp);
+    let phase_budget = Duration::from_secs(secs);
     let sk = peer_public_key(&parse(args, "--server-key", None));
     let id = load_or_generate(&PathBuf::from(parse(
         args,
@@ -3279,7 +3597,7 @@ fn failover_client(args: &[String]) {
     let mut negotiation =
         VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS).unwrap();
     let negotiation_hello = negotiation.client_hello().unwrap();
-    let u = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let u = bind_udp_for_peer(target);
     diag.event(args, "socket_bind");
     u.set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
@@ -3302,7 +3620,8 @@ fn failover_client(args: &[String]) {
     let mut selection = None;
     for _ in 0..20 {
         diag.event(args, "client_send");
-        u.send_to(&negotiation_hello, target).unwrap();
+        u.send_to(&negotiation_hello, target)
+            .unwrap_or_else(|_| fail("UDP send failed"));
         diag.event(args, "client_hello_sent");
         emit_diagnostic(args, "client", "udp_hello_sent", 0, "");
         match u.recv_from(&mut buf) {
@@ -3330,7 +3649,7 @@ fn failover_client(args: &[String]) {
     let negotiation_response = buf[..n].to_vec();
     negotiation
         .client_accept_response(&negotiation_response)
-        .unwrap();
+        .unwrap_or_else(|_| fail("UDP negotiation rejected"));
     let binding = negotiation.authenticated_binding().unwrap();
     let mut hs = InitiatorHandshake::new_with_prologue_binding(
         &id,
@@ -3343,7 +3662,8 @@ fn failover_client(args: &[String]) {
     let first = hs.first_message().unwrap();
     let mut response = None;
     for _ in 0..20 {
-        u.send_to(&first, target).unwrap();
+        u.send_to(&first, target)
+            .unwrap_or_else(|_| fail("UDP send failed"));
         match u.recv_from(&mut buf) {
             Ok((n, peer)) if peer == target => {
                 response = Some(n);
@@ -3363,7 +3683,9 @@ fn failover_client(args: &[String]) {
     }
     let n = response.unwrap_or_else(|| fail("UDP Noise timeout"));
     let noise_response = buf[..n].to_vec();
-    let mut us = hs.finish(&noise_response, context(1)).unwrap();
+    let mut us = hs
+        .finish(&noise_response, context(1))
+        .unwrap_or_else(|_| fail("UDP authentication failed"));
     let payload = vec![b'x'; bytes];
     let mut delivery =
         SessionRuntime::new(SessionId(7001), runtime_limits(bytes, count), 0).unwrap();
@@ -3379,7 +3701,8 @@ fn failover_client(args: &[String]) {
     }
     println!("carrier_event name=udp_authenticated session=7001 generation=0");
     if args.iter().any(|a| a == "--send-late-udp-hello") {
-        u.send_to(&negotiation_hello, target).unwrap();
+        u.send_to(&negotiation_hello, target)
+            .unwrap_or_else(|_| fail("UDP send failed"));
         emit_diagnostic(args, "client", "late_udp_hello_sent", 0, "");
     }
     let udp_record = records[0].clone();
@@ -3455,7 +3778,8 @@ fn failover_client(args: &[String]) {
             }
         }
     } else {
-        u.send_to(&encrypted, target).unwrap();
+        u.send_to(&encrypted, target)
+            .unwrap_or_else(|_| fail("UDP send failed"));
     }
     // R9: under --reliable-udp, a second offered record also rides the
     // reliable-UDP transport (cwnd admission + on_packet_sent + send) to prove
@@ -3582,8 +3906,11 @@ fn failover_client(args: &[String]) {
                     0,
                     &format!(",\"session_outstanding\":{}", outstanding.len()),
                 );
+                // An out-of-order ACK behind a missing prefix has not
+                // advanced the watermark. Keep that record in replay order.
                 unacked_retained_records = std::mem::take(&mut outstanding);
-                pending_acks.clear();
+                unacked_retained_records.append(&mut pending_acks);
+                unacked_retained_records.sort_by_key(|record| record.offset);
                 break;
             }
             Err(e) => fail(&format!("UDP delivery acknowledgement failed: {e:?}")),
@@ -3875,7 +4202,8 @@ fn failover_client(args: &[String]) {
         .encode()
         .unwrap();
         let encrypted = us.seal_unreliable(&logical).unwrap();
-        u.send_to(&encrypted, target).unwrap();
+        u.send_to(&encrypted, target)
+            .unwrap_or_else(|_| fail("UDP send failed"));
         emit_diagnostic(
             args,
             "client",
@@ -3896,40 +4224,34 @@ fn failover_client(args: &[String]) {
     let mut warm_session = None;
     let mut warm_timing = None;
     if automatic_health_failover && !cold_health_failover {
-        let connect_started = Instant::now();
-        let mut tcp = TcpStream::connect_timeout(
-            &format!("{addr}:{tp}").parse().unwrap(),
-            Duration::from_secs(secs),
-        )
-        .unwrap();
-        let connected = Instant::now();
-        let mut negotiation2 =
-            VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS).unwrap();
-        write_frame(&mut tcp, &negotiation2.client_hello().unwrap()).unwrap();
-        let response2 = read_frame(&mut tcp, MAX_NEGOTIATION_FRAME).unwrap();
-        negotiation2.client_accept_response(&response2).unwrap();
-        let negotiated = Instant::now();
-        let binding2 = negotiation2.authenticated_binding().unwrap();
-        let mut hs2 = InitiatorHandshake::with_resume_negotiation_binding(
+        let ResumeConnection {
+            mut tcp,
+            mut session,
+            connect_started,
+            connected,
+            negotiated,
+            authenticated,
+        } = resume_or_fresh_handshake(
+            args,
+            tcp_target,
+            target,
+            &u,
+            phase_budget,
             &id,
             &sk,
-            b"failover",
-            DOMAIN,
-            &failover_binding(7001, 1, 10_000),
-            binding2.as_bytes(),
-        )
-        .unwrap();
-        write_frame(&mut tcp, &hs2.first_message().unwrap()).unwrap();
-        let response = read_frame(&mut tcp, 1024).unwrap();
-        let mut session = hs2.finish(&response, context(2)).unwrap();
-        let authenticated = Instant::now();
-        negotiation2.admit_data().unwrap();
+            &mut delivery,
+            &mut failover,
+            &records,
+            uncertain_start,
+            count,
+            &mut logical_confirmations,
+        );
         let resume_validated = Instant::now();
         manager
             .prepare_warm_candidate(PathId(2), PathGeneration(1), 7001, 1)
             .unwrap();
-        let readiness_sequence_deadline = (Instant::now() + READINESS_SEQUENCE_TIMEOUT)
-            .min(experiment_origin + Duration::from_secs(secs));
+        let readiness_sequence_deadline =
+            (Instant::now() + READINESS_SEQUENCE_TIMEOUT).min(connect_started + phase_budget);
         let mut readiness_satisfied = authenticated;
         for observation_id in 1..=READINESS_PROBES {
             if observation_id == 3 && args.iter().any(|arg| arg == "--test-readiness-short") {
@@ -3972,7 +4294,7 @@ fn failover_client(args: &[String]) {
                 Some(READINESS_PROBE_TIMEOUT),
             )
             .unwrap_or_else(|_| fail("readiness request deadline elapsed"));
-            write_frame(&mut tcp, &encrypted).unwrap();
+            write_frame(&mut tcp, &encrypted).unwrap_or_else(|_| fail("readiness request failed"));
             bound_stream_to_deadline(
                 &tcp,
                 readiness_sequence_deadline,
@@ -4222,35 +4544,30 @@ fn failover_client(args: &[String]) {
             true,
         )
     } else {
-        let mut negotiation2 =
-            VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS).unwrap();
-        let hello2 = negotiation2.client_hello().unwrap();
-        let connect_started = Instant::now();
-        let mut tcp = TcpStream::connect_timeout(
-            &format!("{addr}:{tp}").parse().unwrap(),
-            Duration::from_secs(secs),
-        )
-        .unwrap();
-        let connected = Instant::now();
-        write_frame(&mut tcp, &hello2).unwrap();
-        let response2 = read_frame(&mut tcp, MAX_NEGOTIATION_FRAME).unwrap();
-        negotiation2.client_accept_response(&response2).unwrap();
-        let negotiated = Instant::now();
-        let binding2 = negotiation2.authenticated_binding().unwrap();
-        let mut hs2 = InitiatorHandshake::with_resume_negotiation_binding(
+        let ResumeConnection {
+            mut tcp,
+            mut session,
+            connect_started,
+            connected,
+            negotiated,
+            authenticated,
+        } = resume_or_fresh_handshake(
+            args,
+            tcp_target,
+            target,
+            &u,
+            phase_budget,
             &id,
             &sk,
-            b"failover",
-            DOMAIN,
-            &failover_binding(7001, 1, 10_000),
-            binding2.as_bytes(),
-        )
-        .unwrap();
-        write_frame(&mut tcp, &hs2.first_message().unwrap()).unwrap();
-        let resp = read_frame(&mut tcp, 1024).unwrap();
-        let mut session = hs2.finish(&resp, context(2)).unwrap();
-        let authenticated = Instant::now();
-        let readiness_sequence_deadline = Instant::now() + READINESS_SEQUENCE_TIMEOUT;
+            &mut delivery,
+            &mut failover,
+            &records,
+            uncertain_start,
+            count,
+            &mut logical_confirmations,
+        );
+        let readiness_sequence_deadline =
+            (Instant::now() + READINESS_SEQUENCE_TIMEOUT).min(connect_started + phase_budget);
         for challenge_id in 1..=READINESS_PROBES {
             let request = ProcessMessage::ReadinessRequest {
                 session: SessionId(7001),
@@ -4267,7 +4584,8 @@ fn failover_client(args: &[String]) {
                 Some(READINESS_PROBE_TIMEOUT),
             )
             .unwrap_or_else(|_| fail("cold readiness request deadline elapsed"));
-            write_frame(&mut tcp, &session.seal(&request).unwrap()).unwrap();
+            write_frame(&mut tcp, &session.seal(&request).unwrap())
+                .unwrap_or_else(|_| fail("cold readiness request failed"));
             bound_stream_to_deadline(
                 &tcp,
                 readiness_sequence_deadline,
@@ -4329,10 +4647,10 @@ fn failover_client(args: &[String]) {
     let mut first_resumed_ack_at = None;
     let mut replayed_records = 0usize;
     let mut tcp_active_sample = None;
-    // H-R9-020: uncertain record count is the ownership-partition width —
-    // uncertain_end - uncertain_start — not records.len()-2. Under
-    // --reliable-udp + migration-back the uncertain set is exactly one record.
-    let uncertain_records = uncertain_end.saturating_sub(uncertain_start);
+    // Include records with lost delivery acknowledgements. An attempted
+    // UDP send alone does not advance the confirmed delivery watermark.
+    let udp_confirmed = logical_confirmations as usize;
+    let uncertain_records = resend_records;
     let post_return_record = if recovery_enabled {
         records.last().cloned()
     } else {
@@ -4365,6 +4683,7 @@ fn failover_client(args: &[String]) {
             .cloned()
             .collect()
     };
+    let replay_deadline = Instant::now() + phase_budget;
     for record in replay_source {
         let logical = ProcessMessage::Data {
             session: SessionId(7001),
@@ -4375,7 +4694,9 @@ fn failover_client(args: &[String]) {
         let encrypted = ts.seal(&logical).unwrap();
         let resumed_sent = Instant::now();
         first_resumed_data_at.get_or_insert(resumed_sent);
-        write_frame(&mut tcp, &encrypted).unwrap();
+        bound_stream_to_deadline(&tcp, replay_deadline, None)
+            .unwrap_or_else(|_| fail("TCP replay deadline elapsed"));
+        write_frame(&mut tcp, &encrypted).unwrap_or_else(|_| fail("TCP replay send failed"));
         let ack = read_frame(&mut tcp, PROCESS_FRAME_MAX)
             .unwrap_or_else(|_| fail("TCP delivery acknowledgement timeout"));
         let plain = ts
@@ -4505,7 +4826,8 @@ fn failover_client(args: &[String]) {
             ),
         );
         let mut recovery_buf = [0u8; READINESS_FRAME_MAX];
-        u.send_to(&ciphertext, target).unwrap();
+        u.send_to(&ciphertext, target)
+            .unwrap_or_else(|_| fail("UDP send failed"));
         u.set_read_timeout(Some(Duration::from_secs(secs.min(3))))
             .unwrap();
         let udp_recovery_sample = match u.recv_from(&mut recovery_buf) {
@@ -4690,7 +5012,8 @@ fn failover_client(args: &[String]) {
                 }
             }
         } else if !drop_r9_data {
-            u.send_to(&sealed, target).unwrap();
+            u.send_to(&sealed, target)
+                .unwrap_or_else(|_| fail("UDP send failed"));
         }
         // H-R9-015: under --reliable-udp the post-return receive owner waits for
         // BOTH the Session DeliveryAck (logical confirmation) AND the Carrier
@@ -4951,6 +5274,10 @@ fn failover_client(args: &[String]) {
             );
         }
     }
+    let confirmed = udp_confirmed + replayed_records + usize::from(post_return_ran);
+    if confirmed != count || delivery.confirmed_watermark(StreamId(1)) != (count * bytes) as u64 {
+        fail("incomplete failover confirmation")
+    }
     emit_diagnostic(
         args,
         "client",
@@ -4958,17 +5285,14 @@ fn failover_client(args: &[String]) {
         count,
         &format!(
             ",\"udp_confirmed_records\":{},\"udp_confirmed_bytes\":{},\"uncertain_records\":{},\"uncertain_bytes\":{},\"replayed_records\":{},\"replayed_bytes\":{},\"confirmed_records\":{},\"confirmed_bytes\":{},\"duplicate_records\":0,\"duplicate_bytes\":0,\"lost_records\":0,\"lost_bytes\":0,\"conflicting_records\":0,\"conflicting_bytes\":0",
-            // H-R9-020: UDP-confirmed = reliable-owned partition start
-            // (records[0..uncertain_start]); a completed post-return record is
-            // separately tracked, not double-counted here.
-            uncertain_start,
-            uncertain_start * bytes,
+            udp_confirmed,
+            udp_confirmed * bytes,
             uncertain_records,
             uncertain_records * bytes,
             replayed_records,
             replayed_records * bytes,
-            uncertain_start + replayed_records + usize::from(post_return_ran),
-            (uncertain_start + replayed_records + usize::from(post_return_ran)) * bytes
+            confirmed,
+            confirmed * bytes
         ),
     );
     println!(
@@ -6834,6 +7158,19 @@ fn main() {
 #[cfg(test)]
 mod cli_regression_tests {
     use super::*;
+    #[test]
+    fn silent_standby_exhausts_resume_budget_without_admission() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = listener.local_addr().unwrap();
+        let client = LocalIdentity::generate().unwrap();
+        let server = LocalIdentity::generate().unwrap();
+        // Keep the listener alive but never send a negotiation response.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let result = connect_resume(target, deadline, &client, server.public_key());
+        assert!(matches!(result, Err("TCP resume deadline elapsed")));
+        assert!(Instant::now() >= deadline);
+    }
+
     #[test]
     fn admit_retransmit_uses_encoded_wire_bytes_not_plaintext() {
         // H-R9-050: the admission gate must be driven by the exact encoded

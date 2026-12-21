@@ -53,7 +53,9 @@ with tarfile.open(archive, "r:gz") as stream:
         if item.mode != mode or item.type != expected_type:
             raise SystemExit(f"unexpected archive mode or type: {item.name}")
 PY
-tar -xzf "$ARCHIVE" -C "$TMP" --no-same-owner --no-same-permissions
+# The archive metadata was checked above. Extract under known permissions
+# inside the private temporary directory, preserving the caller's umask.
+(umask 022; tar -xzf "$ARCHIVE" -C "$TMP" --no-same-owner --no-same-permissions)
 ROOT="$TMP/$ROOT_NAME"
 [ -d "$ROOT" ] && [ "$(find "$TMP" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]
 [ "$(stat -c %a "$ROOT/bin/neko-cli")" = 755 ]

@@ -94,6 +94,7 @@ expect_reject() {
   fi
 }
 make_archive valid
+(umask 077; "$ROOT/scripts/release/smoke-package.sh" "$TMP/valid.tar.gz") | grep -q 'execution skipped'
 "$ROOT/scripts/release/smoke-package.sh" "$TMP/valid.tar.gz" | grep -q 'execution skipped'
 for case in root-traversal root-slash root-prefix traversal symlink hardlink fifo unexpected bad-checksum bad-mode bad-exec-mode bad-doc-mode bad-checksum-mode bad-dir-mode checksum-traversal checksum-absolute checksum-duplicate checksum-unexpected; do
   expect_reject "$case"
