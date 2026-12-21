@@ -6404,14 +6404,13 @@ fn reliable_udp_post_return_future_ack_is_rejected() {
     assert!(dack_pos < settled_pos, "{client_log}");
     assert!(pack_pos < settled_pos, "{client_log}");
 }
-// A loopback relay drops the actual fourth client datagram after forwarding
-// selection, handshake and the first acknowledged record. Neither endpoint
-// uses an application fault flag. TCP connects directly to the same server.
+// Drop a data datagram or all application ACKs outside both endpoints.
+// TCP connects directly. The server has no fault flag to predict replays.
 #[test]
 fn warm_failover_survives_datagram_loss_on_both_ip_families() {
     let _lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_neko-cli");
-    for host in ["127.0.0.1", "::1"] {
+    for (host, lose_acks) in [("127.0.0.1", false), ("::1", false), ("127.0.0.1", true)] {
         let sp = tmp("loss-server");
         let cp = tmp("loss-client");
         let sk = key(bin, &sp);
@@ -6433,8 +6432,6 @@ fn warm_failover_survives_datagram_loss_on_both_ip_families() {
             "3",
             "--bytes",
             "16",
-            "--duration",
-            "10",
             "--diagnostic",
             "--experiment-id",
             "dual-stack-loss",
@@ -6443,6 +6440,8 @@ fn warm_failover_survives_datagram_loss_on_both_ip_families() {
             Command::new(bin)
                 .args([
                     "failover-server",
+                    "--duration",
+                    "12",
                     "--udp-port",
                     &upstream.port().to_string(),
                     "--udp-bind",
@@ -6464,15 +6463,17 @@ fn warm_failover_survives_datagram_loss_on_both_ip_families() {
             let mut buf = [0u8; 65536];
             let mut client = None;
             relay
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(6)))
                 .unwrap();
-            for _ in 0..3 {
+            for exchange in 0..3 {
                 let (n, from) = relay.recv_from(&mut buf).unwrap();
                 assert_eq!(*client.get_or_insert(from), from);
                 relay.send_to(&buf[..n], upstream).unwrap();
                 let (n, from) = relay.recv_from(&mut buf).unwrap();
                 assert_eq!(from, upstream);
-                relay.send_to(&buf[..n], client.unwrap()).unwrap();
+                if !lose_acks || exchange < 2 {
+                    relay.send_to(&buf[..n], client.unwrap()).unwrap();
+                }
             }
             let (n, from) = relay.recv_from(&mut buf).unwrap();
             assert_eq!(Some(from), client);
@@ -6485,6 +6486,8 @@ fn warm_failover_survives_datagram_loss_on_both_ip_families() {
             Command::new(bin)
                 .args([
                     "failover-client",
+                    "--duration",
+                    "3",
                     "--addr",
                     host,
                     "--udp-port",
@@ -6517,7 +6520,11 @@ fn warm_failover_survives_datagram_loss_on_both_ip_families() {
             stdout.contains("udp_health_failed session=7001 generation=1 threshold=3"),
             "{stdout}"
         );
-        assert!(stdout.contains(r#""udp_confirmed_records":1,"udp_confirmed_bytes":16,"uncertain_records":2,"uncertain_bytes":32,"replayed_records":2,"replayed_bytes":32,"confirmed_records":3,"confirmed_bytes":48"#), "{stdout}");
+        if lose_acks {
+            assert!(stdout.contains(r#""udp_confirmed_records":0,"udp_confirmed_bytes":0,"uncertain_records":3,"uncertain_bytes":48,"replayed_records":3,"replayed_bytes":48,"confirmed_records":3,"confirmed_bytes":48"#), "{stdout}");
+        } else {
+            assert!(stdout.contains(r#""udp_confirmed_records":1,"udp_confirmed_bytes":16,"uncertain_records":2,"uncertain_bytes":32,"replayed_records":2,"replayed_bytes":32,"confirmed_records":3,"confirmed_bytes":48"#), "{stdout}");
+        }
         assert_eq!(
             log.matches(r#""event":"udp_delivery_ack_sent""#).count(),
             1,
@@ -6525,7 +6532,7 @@ fn warm_failover_survives_datagram_loss_on_both_ip_families() {
         );
         assert_eq!(
             log.matches(r#""event":"tcp_delivery_ack_sent""#).count(),
-            2,
+            if lose_acks { 3 } else { 2 },
             "{log}"
         );
         assert!(log.contains(&format!("failover_server_ok session=7001 records=3 application_bytes_total=48 bytes_hex={} ", "78".repeat(48))), "{log}");
