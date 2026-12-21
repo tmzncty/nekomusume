@@ -329,3 +329,16 @@ bash scripts/release/smoke-package.sh dist/*.tar.gz
 `--diagnostic` 日志中的 `failover_timing` / `failover_accounting` /
 `udp_health_failed` / `tcp_delivery_ack_validated` / `ordered_records_complete`
 与 `failover_server_ok` 是本次所有表格数字的直接来源。
+
+---
+
+## 9. 后续（2026-12-21）
+
+- **P1-2 已修**（`8567526`、`064ff6f`）：客户端在 TCP 恢复被拒后先用 UDP 重新
+  握手，在阶段预算内重送尚未确认的 UDP-owned 记录，再在同一新 guard 上完成
+  TCP 恢复；回归测试
+  `cold_health_failover_after_preprogress_expiry_recovers_by_fresh_handshake`
+  —— 不带修复时失败于 `TCP resume frame failed`，带修复通过。本地门禁在
+  `064ff6f` 上 `scripts/check.sh` rc=0（52 suite，862 passed，0 failed）。
+- **P1-1 设计提案**：`docs/research/session-runtime-retention-proposal-20261221.md`
+  （未改代码；等 maintainer 对 D019 / `events` 上界的决策）。
