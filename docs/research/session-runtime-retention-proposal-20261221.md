@@ -1,6 +1,6 @@
 # 提案：长连接下 SessionRuntime 保留量有界化（P1-1）
 
-**状态**：提案 — 不改代码，等 maintainer 决策（D019 / events 保留历史上界）
+**状态**：已采纳（D078）— 管理员 2026-12-21 授权实施；选项 A + C2
 **日期**：2026-12-21
 **来源**：`docs/reviews/independent-prod-readiness-review-01af251-20261221.md` §5 P1-1
 **对照提交**：`01af251376e39835d48cdd8b27598e35b25a1f75`
