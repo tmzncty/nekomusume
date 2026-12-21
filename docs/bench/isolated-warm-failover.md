@@ -53,6 +53,12 @@ The server needs an enclosing deadline long enough for the entire trial.
 An x86-64 Linux package from `9ef9d014ce8eef5fe1df00cb8135e285962fc863`
 was built with Rust 1.100.1. The extracted binary SHA-256 was
 `8a8a7e0d9d6c32903f90e3599f84d0554055068c92c649d12e567edf67bb1ca4`.
+Rebuilding from `01af251` with rustc 1.98.0 produced archive SHA-256
+`e7284681f6e2d3ce26311215937c2c7dd628cedb0c4f32ac6e9bf3196954dba4` and
+binary SHA-256 `a9abe059d0858a1866e7bf9ad714146f6ffc9bcf0b630299f6e4896c6e937f89`;
+the archive hash also matches the package reproducibility self-check. The
+binary hash differs from the 1.100.1 build because of the toolchain, not
+because reproducibility failed — compare hashes only within one toolchain.
 Three trials per case used UDP 40081, TCP 40080, a 6-second client duration,
 a 15-second server duration, three 16-byte synthetic records and automatic
 warm failover. The packaged binary completed all 12 trials. Each receiver
