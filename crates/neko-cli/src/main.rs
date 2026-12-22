@@ -54,7 +54,7 @@ const USAGE: &str = "Usage: neko <server|client|probe|health-observe|failover|mu
   probe --matrix --target LOOPBACK:PORT --transport tcp|udp --ip-version ipv4|ipv6 [--timeout-ms 1-5000] [--bytes 1-1200] [--json]: local-loopback only
   client|server --transport udp [--plpmtud]: opt-in PLPMTUD probe exchange (D067; both ends must pass the flag; fail-closed; experimental)
   lab --scenario reliable-udp [--rounds 4-64] [--drop-every 0|2-16] [--drop-ack-every 0-16] [--settle-ms 1-20000] [--json]: bounded loopback reliable-UDP fixture (controlled suppression is not natural loss; manager decision only, no TCP socket; not production)
-  --count N: bounded authenticated exchanges (1-64; periodic 1-600)\n  periodic-*: one TCP Session, duration 1-600s, interval 100-5000ms, <=1MiB app data; reconnect unsupported\n  failover --role server|client: canonical bounded failover command\n  failover-server|failover-client: legacy aliases for failover\n  NEKO_MEASUREMENT=1 (research-only): relaxes duration/count/periodic-byte/multistream ceilings for limit measurement (see capabilities); default limits always apply otherwise
+  --count N: bounded authenticated exchanges (1-64; periodic 1-600)\n  periodic-*: one TCP Session, duration 1-600s, interval 100-5000ms, <=1MiB app data; reconnect unsupported\n  failover --role server|client: canonical bounded failover command\n  failover --reliable-udp: experimental reliable-UDP transport (the initial two reliable records retransmit on PTO); server --duration must outlive the client - non-AHF (without --migration-back): > client duration + replay ~80 ms per remaining record + handshake; with --automatic-health-failover: >= 2x client + ~3-4 s - so default equal durations expire the server first\n  failover-server|failover-client: legacy aliases for failover\n  NEKO_MEASUREMENT=1 (research-only): relaxes duration/count/periodic-byte/multistream ceilings for limit measurement (see capabilities); default limits always apply otherwise
   capabilities [--json]: secret-free build, command, default, and limit report\n\nBounded authenticated research probe only; research-scope SOCKS5 entry (socks-server/socks-client, measurement-gated) per D071.\n";
 const MAX_PORT: u16 = 40100;
 const MAX_BYTES: usize = neko_crypto::MAX_UNRELIABLE_DATAGRAM;
@@ -2258,17 +2258,44 @@ fn failover_server(args: &[String]) {
                 if datagram_peer != peer {
                     continue;
                 }
+                // W7 r1 / B2: the retained pre-auth owner's bounded input
+                // allowance is spent -> bounded rejection of THIS datagram, not
+                // a responder exit. This stream is already Noise-authenticated
+                // and same-peer checked (the `secure` owner above); on
+                // exhaustion the owner is released once (the ticket is already
+                // terminal from `charge_input`, and the cached first-Noise
+                // response goes with it — identical cleanup to the first
+                // accepted Data), so later datagrams are outside pre-auth
+                // ownership exactly as after application progress. Nothing is
+                // refunded or reset: pre-auth traffic keeps the same bounded
+                // ticket ceiling, and the ticket itself still fails closed.
+                let mut retained_budget_exhausted = false;
                 if let Some(admission) = handshake_admission.as_mut() {
-                    preauth
-                        .charge_input(admission, n, 4096)
-                        .unwrap_or_else(|_| fail("pre-auth retained-owner input rejected"));
+                    if preauth.charge_input(admission, n, 4096).is_err() {
+                        retained_budget_exhausted = true;
+                    } else {
+                        emit_diagnostic(
+                            args,
+                            "server",
+                            "udp_retained_input_charged",
+                            0,
+                            &format!(",\"ciphertext_bytes\":{}", n),
+                        );
+                    }
+                }
+                if retained_budget_exhausted {
+                    if let Some(admission) = handshake_admission.take() {
+                        preauth.release(admission);
+                    }
+                    handshake_cache = None;
                     emit_diagnostic(
                         args,
                         "server",
-                        "udp_retained_input_charged",
+                        "udp_preauth_input_budget_exhausted",
                         0,
-                        &format!(",\"ciphertext_bytes\":{}", n),
+                        &format!(",\"ciphertext_bytes\":{},\"released\":true", n),
                     );
+                    continue;
                 }
                 if let Some((first, response)) = handshake_cache.as_ref() {
                     if buf[..n] == first[..] {
@@ -2300,8 +2327,15 @@ fn failover_server(args: &[String]) {
                         let stream = record.stream;
                         let offset = record.offset;
                         let len = record.data.len();
-                        if session == SessionId(7001)
-                            && runtime
+                        // W7 r1 (docs/bench/evidence-gaps-20261222.md §1.1): an
+                        // authenticated Data record the Session receive window
+                        // refuses — e.g. a reordered reliable-UDP record whose
+                        // offset is not the contiguous next one — is typed
+                        // negative feedback, never silence. The accepted branch
+                        // below is unchanged: a rejected record still gets no
+                        // packet ACK, no DeliveryAck and no recovery tracking.
+                        let rejected_reason = if session == SessionId(7001) {
+                            runtime
                                 .receive(
                                     InboundRecord {
                                         stream,
@@ -2310,8 +2344,11 @@ fn failover_server(args: &[String]) {
                                     },
                                     1,
                                 )
-                                .is_ok()
-                        {
+                                .err()
+                        } else {
+                            None
+                        };
+                        if session == SessionId(7001) && rejected_reason.is_none() {
                             // H-R9-003: only a valid authenticated Data packet
                             // that reached Session delivery is recorded in the
                             // recovery/ACK tracker — non-Data/malformed packets
@@ -2561,6 +2598,23 @@ fn failover_server(args: &[String]) {
                             if let Some(delivered) = runtime.pop_receive(2).unwrap() {
                                 app.extend_from_slice(&delivered.data);
                             }
+                        } else if let Some(reason) = rejected_reason {
+                            emit_diagnostic(
+                                args,
+                                "server",
+                                "udp_record_rejected",
+                                0,
+                                &format!(
+                                    ",\"stream\":{},\"offset\":{},\"len\":{},\"expected\":{},\"reason\":\"{:?}\"",
+                                    stream.0,
+                                    offset,
+                                    len,
+                                    runtime
+                                        .next_receive(stream)
+                                        .map_or_else(|| "null".to_string(), |n| n.to_string()),
+                                    reason
+                                ),
+                            );
                         }
                     }
                 }
@@ -3735,12 +3789,18 @@ fn failover_client(args: &[String]) {
     } else {
         None
     };
+    // W7 r1 / R9 initial-phase PTO: the first packet number carried by each
+    // reliable-owned initial record, so an initial-phase PTO retransmission can
+    // name the exact original packet it replaces (same evidence shape as the
+    // post-return retransmit event).
+    let mut initial_reliable_pns: Vec<(u64, u64)> = Vec::new();
     if let Some(rt) = rt.as_mut() {
         // cwnd admission before committing Session byte offset/recovery owner.
         if !rt.can_send(encrypted.len() as u64) {
             fail("r9 cwnd refused initial send");
         }
         let pn = u64::from_be_bytes(encrypted[..8].try_into().unwrap());
+        initial_reliable_pns.push((udp_record.offset, pn));
         rt.on_packet_sent(
             pn,
             recovery_epoch.elapsed().as_micros() as u64,
@@ -3799,6 +3859,7 @@ fn failover_client(args: &[String]) {
             fail("r9 cwnd refused second send");
         }
         let pn = u64::from_be_bytes(e2[..8].try_into().unwrap());
+        initial_reliable_pns.push((rec.offset, pn));
         rt.on_packet_sent(
             pn,
             recovery_epoch.elapsed().as_micros() as u64,
@@ -3879,6 +3940,21 @@ fn failover_client(args: &[String]) {
     // admitted outstanding records, cleared at operation completion.
     let mut confirmed_acks = std::collections::BTreeSet::new();
     while !outstanding.is_empty() {
+        // R9 initial-phase PTO (W7 r1, docs/bench/evidence-gaps-20261222.md
+        // §1.1): the two reliable-owned records are Recovery-owned from their
+        // first send, so the bounded wait must wake at the next PTO deadline
+        // instead of parking until the application deadline — one reorder or
+        // loss on the public path must not strand an unconfirmed record until
+        // `--duration` expires. Same clamp shape as the post-return owner: a
+        // read-only deadline query, no transition unless the PTO deadline is
+        // actually reached, and the application deadline is always the earlier
+        // bound when it comes first. With no runtime or nothing in flight the
+        // bound is exactly the original application deadline.
+        let wait_deadline = rt
+            .as_ref()
+            .and_then(|rt| rt.recovery_engine().next_pto_deadline_us(1_000, 0))
+            .map(|pto_us| application_deadline.min(recovery_epoch + Duration::from_micros(pto_us)))
+            .unwrap_or(application_deadline);
         let outcome = match recv_udp_delivery_ack(
             &u,
             target,
@@ -3886,7 +3962,7 @@ fn failover_client(args: &[String]) {
             &mut outstanding,
             &negotiation_response,
             &noise_response,
-            application_deadline,
+            wait_deadline,
             &mut admission_diagnostic,
             rt.as_mut(),
             &mut malformed,
@@ -3894,6 +3970,90 @@ fn failover_client(args: &[String]) {
             &mut confirmed_acks,
         ) {
             Ok(outcome) => outcome,
+            // R9 initial-phase PTO wakeup: a clamped wait that expired BEFORE
+            // the application deadline is not a terminal timeout — fire the
+            // due probe(s), retransmit the due reliable frames under fresh
+            // packet numbers, and keep waiting. Only an expired application
+            // deadline reaches the two terminal/retaining arms below.
+            Err("UDP delivery acknowledgement timeout")
+                if reliable_udp && Instant::now() < application_deadline =>
+            {
+                if let Some(rt) = rt.as_mut() {
+                    let now_us = recovery_epoch.elapsed().as_micros() as u64;
+                    if let Some((pto_deadline, probes)) = due_pto_probe(rt, now_us) {
+                        emit_diagnostic(
+                            args,
+                            "client",
+                            "r9_udp_pto_fired",
+                            0,
+                            &format!(
+                                ",\"deadline_us\":{},\"fired_at_us\":{},\"pto_count\":{}",
+                                pto_deadline,
+                                now_us,
+                                rt.recovery_engine().pto_count
+                            ),
+                        );
+                        for (frame, plaintext) in probes {
+                            // Bind the probe to the still-outstanding logical
+                            // record by stable FrameId (Session byte offset)
+                            // AND payload length. A frame already consumed by a
+                            // DeliveryAck (or one whose record is no longer
+                            // outstanding) is skipped — never guessed by
+                            // position, never unwrapped.
+                            let Some(rec) = outstanding
+                                .iter()
+                                .find(|r| r.offset == frame.0 && r.data.len() == plaintext.len())
+                            else {
+                                continue;
+                            };
+                            let Some(&(_, original_pn)) = initial_reliable_pns
+                                .iter()
+                                .find(|(offset, _)| *offset == rec.offset)
+                            else {
+                                continue;
+                            };
+                            let re_msg = ProcessMessage::Data {
+                                session: SessionId(7001),
+                                record: OutboundRecord {
+                                    stream: rec.stream,
+                                    offset: rec.offset,
+                                    data: plaintext,
+                                },
+                            }
+                            .encode();
+                            let Ok(re_msg) = re_msg else { continue };
+                            let Ok(re_sealed) = us.seal_unreliable(&re_msg) else {
+                                continue;
+                            };
+                            let rpn =
+                                u64::from_be_bytes(re_sealed[..8].try_into().unwrap_or([0u8; 8]));
+                            // H-R9-041: congestion admission on exact encoded
+                            // wire bytes, before Recovery ownership commit.
+                            if !admit_retransmit(rt, rpn, now_us, &re_sealed, frame) {
+                                continue;
+                            }
+                            // H-R9-051: socket send is part of the transaction —
+                            // a failed send rolls back Recovery ownership and
+                            // must not emit positive retransmit evidence.
+                            if u.send_to(&re_sealed, target).is_err() {
+                                let _ = rt.abandon_retransmit(rpn);
+                                continue;
+                            }
+                            emit_diagnostic(
+                                args,
+                                "client",
+                                "r9_udp_retransmit_sent",
+                                0,
+                                &format!(
+                                    ",\"packet_number\":{},\"original_packet_number\":{},\"frame\":{}",
+                                    rpn, original_pn, frame.0
+                                ),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             // R-MBOX-ROOTLESS-LOSS: only the ordinary bounded receive timeout
             // is a non-terminal continuation under --automatic-health-failover
             // (H-R9-068 precedent). Every other error (socket failure,
