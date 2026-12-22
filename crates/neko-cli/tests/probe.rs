@@ -5482,6 +5482,111 @@ fn reliable_udp_ack_loss_delayed_original_reorder_settles() {
     );
     assert!(client_log.contains("failover_client_ok"), "{client_log}");
 }
+#[test]
+fn default_failover_path_emits_no_reliable_udp_events() {
+    // D3: the W7 r1 fix lives behind --reliable-udp. Without the flag the same
+    // failover exchange must carry none of the events this fix introduces:
+    // no initial-phase PTO probe, no retransmit, and none of the new
+    // server-side diagnostics (typed rejection, retained pre-auth budget
+    // exhaustion). Pre-existing shared events (`r9_udp_delivery_ack_validated`
+    // and `udp_retained_input_charged`) still fire in default mode and are NOT
+    // part of this claim.
+    let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    let sp = tmp("default-path-server");
+    let cp = tmp("default-path-client");
+    let sk = key(bin, &sp);
+    let ck = key(bin, &cp);
+    let (udp_lease, tcp_lease) = failover_port_leases();
+    let udp = udp_lease.port();
+    let tcp = tcp_lease.port();
+    udp_lease.release();
+    tcp_lease.release();
+    let server = Command::new(bin)
+        .args([
+            "failover",
+            "--role",
+            "server",
+            "--udp-port",
+            &udp.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--identity",
+            sp.to_str().unwrap(),
+            "--client-key",
+            &ck,
+            "--count",
+            "3",
+            "--bytes",
+            "16",
+            "--duration",
+            "5",
+            "--udp-bind",
+            &format!("127.0.0.1:{udp}"),
+            "--tcp-bind",
+            &format!("127.0.0.1:{tcp}"),
+            "--diagnostic",
+            "--experiment-id",
+            "default-path-server",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let server = ready_failover_server(server);
+    let out = bounded_client_output(
+        Command::new(bin).args([
+            "failover",
+            "--role",
+            "client",
+            "--addr",
+            "127.0.0.1",
+            "--udp-port",
+            &udp.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--server-key",
+            &sk,
+            "--identity",
+            cp.to_str().unwrap(),
+            "--count",
+            "3",
+            "--bytes",
+            "16",
+            "--duration",
+            "3",
+            "--diagnostic",
+            "--experiment-id",
+            "default-path-client",
+        ]),
+        Duration::from_secs(8),
+    );
+    let (srv_status, server_log) = finish_server(server);
+    let _ = fs::remove_file(sp);
+    let _ = fs::remove_file(cp);
+    let client_log = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{client_log} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(srv_status.success(), "{server_log}");
+    assert!(client_log.contains("failover_client_ok"), "{client_log}");
+    assert!(
+        server_log.contains("failover_server_ok session=7001 records=3"),
+        "{server_log}"
+    );
+    for event in [
+        "r9_udp_pto_fired",
+        "r9_udp_retransmit_sent",
+        "udp_record_rejected",
+        "udp_preauth_input_budget_exhausted",
+    ] {
+        assert!(!client_log.contains(event), "{event}: {client_log}");
+        assert!(!server_log.contains(event), "{event}: {server_log}");
+    }
+}
+
 /// Bounded loopback UDP relay for the initial reliable-UDP fault tests.
 ///
 /// The failover client's 1st/2nd client->server datagrams are the negotiation
