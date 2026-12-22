@@ -5482,6 +5482,383 @@ fn reliable_udp_ack_loss_delayed_original_reorder_settles() {
     );
     assert!(client_log.contains("failover_client_ok"), "{client_log}");
 }
+/// Bounded loopback UDP relay for the initial reliable-UDP fault tests.
+///
+/// The failover client's 1st/2nd client->server datagrams are the negotiation
+/// hello and the Noise first message; the 3rd/4th are the two reliable-owned
+/// Session Data records (offset 0 and offset `--bytes`). The relay binds the
+/// port the client targets (`--udp-port`) and forwards to the server's real UDP
+/// port, so a deterministic reorder or drop of those two records needs no seam
+/// in the production binary.
+#[derive(Clone, Copy)]
+enum InitialRecordFault {
+    /// Deliver record 1 before record 0 — the W7 r1 reorder shape
+    /// (docs/bench/evidence-gaps-20261222.md §1.1).
+    SwapFirstTwoRecords,
+    /// Forward record 0, then drop every later client datagram: record 1 is
+    /// lost and no PTO retransmission can arrive.
+    DropAfterFirstRecord,
+}
+
+fn spawn_initial_record_relay(
+    relay: UdpSocket,
+    upstream: std::net::SocketAddr,
+    fault: InitialRecordFault,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let relay_stop = stop.clone();
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        let mut client: Option<std::net::SocketAddr> = None;
+        let mut client_datagrams = 0usize;
+        let mut held: Option<Vec<u8>> = None;
+        relay
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        while !relay_stop.load(Ordering::Acquire) {
+            let Ok((n, from)) = relay.recv_from(&mut buf) else {
+                continue;
+            };
+            if from == upstream {
+                if let Some(peer) = client {
+                    let _ = relay.send_to(&buf[..n], peer);
+                }
+                continue;
+            }
+            client.get_or_insert(from);
+            client_datagrams += 1;
+            match fault {
+                InitialRecordFault::SwapFirstTwoRecords if client_datagrams == 3 => {
+                    held = Some(buf[..n].to_vec());
+                }
+                InitialRecordFault::SwapFirstTwoRecords if client_datagrams == 4 => {
+                    let _ = relay.send_to(&buf[..n], upstream);
+                    if let Some(datagram) = held.take() {
+                        let _ = relay.send_to(&datagram, upstream);
+                    }
+                }
+                InitialRecordFault::SwapFirstTwoRecords => {
+                    let _ = relay.send_to(&buf[..n], upstream);
+                }
+                InitialRecordFault::DropAfterFirstRecord if client_datagrams >= 4 => {}
+                InitialRecordFault::DropAfterFirstRecord => {
+                    let _ = relay.send_to(&buf[..n], upstream);
+                }
+            }
+        }
+    });
+    (stop, handle)
+}
+
+#[test]
+fn reliable_udp_initial_record_reorder_recovers_via_initial_pto() {
+    // W7 r1 (docs/bench/evidence-gaps-20261222.md §1.1) reproduction: on the
+    // public path the two initial reliable-UDP records arrived out of order.
+    // Record 1 (offset 1170) reached the server first, the Session receive window
+    // refused the discontiguous offset and it was never confirmed; the client
+    // then waited out its whole application deadline because the initial
+    // records had no PTO owner. The relay swaps exactly those two
+    // client->server records. Required outcome: the server types the rejection
+    // (no ACK for the reordered datagram, responder stays alive) and the client
+    // recovers the unconfirmed record through its initial-phase PTO
+    // retransmission, so the whole exchange settles.
+    let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    let sp = tmp("r9-init-ro-server");
+    let cp = tmp("r9-init-ro-client");
+    let sk = key(bin, &sp);
+    let ck = key(bin, &cp);
+    let (udp_lease, tcp_lease) = failover_port_leases();
+    let udp = udp_lease.port();
+    let tcp = tcp_lease.port();
+    let relay = (40080..=40100)
+        .filter(|p| *p != udp && *p != tcp)
+        .find_map(|p| UdpSocket::bind(("127.0.0.1", p)).ok())
+        .expect("loopback relay port");
+    let relay_port = relay.local_addr().unwrap().port();
+    let upstream = std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), udp);
+    udp_lease.release();
+    tcp_lease.release();
+    let server = Command::new(bin)
+        .args([
+            "failover-server",
+            "--udp-port",
+            &udp.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--identity",
+            sp.to_str().unwrap(),
+            "--client-key",
+            &ck,
+            "--count",
+            "3",
+            "--bytes",
+            "1170",
+            "--duration",
+            "12",
+            "--udp-bind",
+            &format!("127.0.0.1:{udp}"),
+            "--tcp-bind",
+            &format!("127.0.0.1:{tcp}"),
+            "--reliable-udp",
+            "--diagnostic",
+            "--experiment-id",
+            "r9-init-ro-server",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let server = ready_failover_server(server);
+    let (stop, relay_handle) =
+        spawn_initial_record_relay(relay, upstream, InitialRecordFault::SwapFirstTwoRecords);
+    let out = bounded_client_output(
+        Command::new(bin).args([
+            "failover-client",
+            "--addr",
+            "127.0.0.1",
+            "--udp-port",
+            &relay_port.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--server-key",
+            &sk,
+            "--identity",
+            cp.to_str().unwrap(),
+            "--count",
+            "3",
+            "--bytes",
+            "1170",
+            "--duration",
+            "6",
+            "--reliable-udp",
+            "--diagnostic",
+            "--experiment-id",
+            "r9-init-ro-client",
+        ]),
+        Duration::from_secs(14),
+    );
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    relay_handle.join().unwrap();
+    let (srv_status, server_log) = finish_server(server);
+    let _ = fs::remove_file(sp);
+    let _ = fs::remove_file(cp);
+    let client_log = String::from_utf8_lossy(&out.stdout);
+    let client_err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{client_log} {client_err}");
+    assert!(srv_status.success(), "{server_log}");
+    // Server: the reordered record is a typed rejection naming the offset it
+    // could not accept and the contiguous offset the receive window expected.
+    assert_eq!(
+        server_log
+            .matches("\"event\":\"udp_record_rejected\"")
+            .count(),
+        1,
+        "{server_log}"
+    );
+    assert!(
+        server_log.contains(
+            r#""role":"server","event":"udp_record_rejected","seq":0,"stream":1,"offset":1170,"len":1170,"expected":0,"reason":"Protocol" }"#
+        ),
+        "{server_log}"
+    );
+    // The rejected datagram got no Session DeliveryAck: the first confirmed
+    // record is offset 0 (seq 0), not the reordered offset 16 (seq 1).
+    let first_ack = server_log
+        .lines()
+        .find(|l| l.contains("\"event\":\"udp_delivery_ack_sent\""))
+        .unwrap_or("");
+    assert!(first_ack.contains("\"seq\":0,"), "{server_log}");
+    // No pre-auth admission rejection: the responder stayed alive through the
+    // reorder and the retransmission.
+    assert!(
+        !server_log.contains("malformed_or_unadmitted"),
+        "{server_log}"
+    );
+    assert!(
+        !server_log.contains("pre-auth retained-owner input rejected"),
+        "{server_log}"
+    );
+    // Client: the initial-phase PTO fired and retransmitted the unconfirmed
+    // record (frame 16) under a fresh packet number.
+    let pto_ev: Vec<&str> = client_log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"r9_udp_pto_fired\""))
+        .collect();
+    assert!(!pto_ev.is_empty(), "{client_log}");
+    let re_ev: Vec<&str> = client_log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"r9_udp_retransmit_sent\""))
+        .collect();
+    assert!(!re_ev.is_empty(), "{client_log}");
+    for line in &re_ev {
+        assert!(line.contains("\"frame\":1170"), "{client_log}");
+        let pn = line
+            .split("\"packet_number\":")
+            .nth(1)
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let original = line
+            .split("\"original_packet_number\":")
+            .nth(1)
+            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        assert_ne!(pn, u64::MAX, "{client_log}");
+        assert_ne!(pn, original, "{client_log}");
+    }
+    // Settlement: both reliable records confirmed over UDP, the remaining
+    // record replayed over TCP, zero duplicate/lost/conflict bytes.
+    assert!(
+        client_log.contains(r#""udp_confirmed_records":2,"udp_confirmed_bytes":2340,"uncertain_records":1,"uncertain_bytes":1170,"replayed_records":1,"replayed_bytes":1170,"confirmed_records":3,"confirmed_bytes":3510,"duplicate_records":0,"duplicate_bytes":0,"lost_records":0,"lost_bytes":0,"conflicting_records":0,"conflicting_bytes":0"#),
+        "{client_log}"
+    );
+    assert!(client_log.contains("failover_client_ok"), "{client_log}");
+    assert!(
+        server_log
+            .contains("failover_server_ok session=7001 records=3 application_bytes_total=3510"),
+        "{server_log}"
+    );
+}
+
+#[test]
+fn reliable_udp_initial_record_loss_stays_bounded_failure() {
+    // A4: a lost initial reliable record whose PTO retransmissions never arrive
+    // must end in the ordinary bounded application-deadline failure — rc=2 at
+    // about `--duration`, never a hang and never an unbounded retransmit
+    // stream. After PERSISTENT_CONGESTION_PTO_THRESHOLD (3) PTOs the Reno
+    // window collapses to 2*MSS and the re-send gate refuses further copies
+    // (1170-byte payloads => 1250-byte wire packets, so 2*MSS = 2400 admits
+    // no further 1250-byte copy once 2 copies are already in flight),
+    // while the probe deadline keeps backing off until the application
+    // deadline is the earlier bound. PTO is a loss *recovery* aid, not a
+    // guarantee: this negative result is kept as evidence of that bound.
+    let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    let sp = tmp("r9-init-loss-server");
+    let cp = tmp("r9-init-loss-client");
+    let sk = key(bin, &sp);
+    let ck = key(bin, &cp);
+    let (udp_lease, tcp_lease) = failover_port_leases();
+    let udp = udp_lease.port();
+    let tcp = tcp_lease.port();
+    let relay = (40080..=40100)
+        .filter(|p| *p != udp && *p != tcp)
+        .find_map(|p| UdpSocket::bind(("127.0.0.1", p)).ok())
+        .expect("loopback relay port");
+    let relay_port = relay.local_addr().unwrap().port();
+    let upstream = std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), udp);
+    udp_lease.release();
+    tcp_lease.release();
+    let server = Command::new(bin)
+        .args([
+            "failover-server",
+            "--udp-port",
+            &udp.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--identity",
+            sp.to_str().unwrap(),
+            "--client-key",
+            &ck,
+            "--count",
+            "3",
+            "--bytes",
+            "1170",
+            "--duration",
+            "8",
+            "--udp-bind",
+            &format!("127.0.0.1:{udp}"),
+            "--tcp-bind",
+            &format!("127.0.0.1:{tcp}"),
+            "--reliable-udp",
+            "--diagnostic",
+            "--experiment-id",
+            "r9-init-loss-server",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let server = ready_failover_server(server);
+    let (stop, relay_handle) =
+        spawn_initial_record_relay(relay, upstream, InitialRecordFault::DropAfterFirstRecord);
+    let started = Instant::now();
+    let out = bounded_client_output(
+        Command::new(bin).args([
+            "failover-client",
+            "--addr",
+            "127.0.0.1",
+            "--udp-port",
+            &relay_port.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--server-key",
+            &sk,
+            "--identity",
+            cp.to_str().unwrap(),
+            "--count",
+            "3",
+            "--bytes",
+            "1170",
+            "--duration",
+            "4",
+            "--reliable-udp",
+            "--diagnostic",
+            "--experiment-id",
+            "r9-init-loss-client",
+        ]),
+        Duration::from_secs(10),
+    );
+    let elapsed = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    relay_handle.join().unwrap();
+    let (srv_status, server_log) = finish_server(server);
+    let _ = fs::remove_file(sp);
+    let _ = fs::remove_file(cp);
+    let client_log = String::from_utf8_lossy(&out.stdout);
+    let client_err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{client_log}");
+    // A1 falsifier: the failure is the application-deadline timeout, not a
+    // 100 ms tick or an early PTO give-up.
+    assert!(
+        elapsed >= Duration::from_secs(3),
+        "client must fail at the application deadline: {elapsed:?} {client_log} {client_err}"
+    );
+    assert!(
+        client_err.contains("UDP delivery acknowledgement failed"),
+        "{client_err}"
+    );
+    let pto_count = client_log.matches("\"event\":\"r9_udp_pto_fired\"").count();
+    assert!(
+        pto_count >= 3,
+        "initial PTO must keep probing past the collapse threshold: {pto_count} {client_log}"
+    );
+    let re_count = client_log
+        .matches("\"event\":\"r9_udp_retransmit_sent\"")
+        .count();
+    assert!(
+        (1..=3).contains(&re_count),
+        "persistent-congestion collapse bounds the retransmit copies: {re_count} {client_log}"
+    );
+    assert!(!client_log.contains("failover_client_ok"), "{client_log}");
+    assert!(
+        !client_log.contains("\"event\":\"r9_udp_in_flight_settled\""),
+        "{client_log}"
+    );
+    // Server: bounded failure at its own duration too — never a process exit
+    // from pre-auth accounting.
+    assert!(!srv_status.success(), "{server_log}");
+    assert!(
+        !server_log.contains("pre-auth retained-owner input rejected"),
+        "{server_log}"
+    );
+}
 #[test]
 fn reliable_udp_first_send_socket_failure_rolls_back() {
     // H-R9-062: inject a socket error on the PRODUCTION post-return first-send

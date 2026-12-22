@@ -1598,6 +1598,13 @@ impl SessionRuntime {
         self.event(now_ms, RuntimeEventKind::StreamClosed);
         Ok(())
     }
+    /// Read-only receive watermark for `stream`: the next contiguous offset the
+    /// Session receive window will accept, or `None` when the stream is
+    /// unknown. Diagnostic-only — mutates no state and is never a delivery
+    /// signal.
+    pub fn next_receive(&self, stream: StreamId) -> Option<u64> {
+        self.streams.get(&stream).map(|s| s.next_receive)
+    }
     pub fn stream_state(&self, stream: StreamId) -> Result<StreamState, RuntimeError> {
         if stream.0 > MAX_RUNTIME_STREAM_ID {
             return Err(RuntimeError::InvalidStreamId);
