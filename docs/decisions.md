@@ -2125,9 +2125,10 @@ offset 0。三条机制：
 
 ### 证据
 
-- 实现提交：`f78222e`（客户端初始阶段 PTO、服务端 typed 拒绝与 B2 (b)、
-  `SessionRuntime::next_receive`、`USAGE` 的 `--reliable-udp` duration 契约、
-  2 个 loopback relay 进程测试）。门禁结果由随后的 docs 提交回填。
+- 提交：`f78222e`（客户端初始阶段 PTO、服务端 typed 拒绝与 B2 (b)、
+  `SessionRuntime::next_receive`、2 个 loopback relay 进程测试）、`b7806d5`（本条
+  条目 + `docs/status.md` RSEC-001 事实补充）、`9c05fc4`（默认路径无新事件回归 +
+  USAGE 的 `--reliable-udp` duration 契约全文）。
 - **负控**（`e3b3dec` 源码 + 同一测试代码，feimo）：
   `reliable_udp_initial_record_reorder_recovers_via_initial_pto` FAIL —— client
   rc=2 `UDP delivery acknowledgement failed: "UDP delivery acknowledgement timeout"`；
@@ -2141,6 +2142,17 @@ offset 0。三条机制：
   `r9_udp_retransmit_sent` ≤ 3）。
 - 测试内 loopback UDP relay（无生产 seam）：交换或丢弃握手后第 3、4 个
   client→server 数据报（即 record 0 / record 1）。
+- 正控原始诊断（reorder，feimo）：server `udp_retained_input_charged` ×2 →
+  `udp_record_rejected {"stream":1,"offset":1170,"len":1170,"expected":0,"reason":"Protocol"}`
+  → `udp_delivery_ack_sent seq:0`（offset 0 先被确认）→ `seq:1`（重传副本）→
+  `tcp_delivery_ack_sent offset:2340`；client `r9_udp_pto_fired
+  {"deadline_us":6110,"fired_at_us":7523,"pto_count":1}` → `r9_udp_retransmit_sent
+  {"packet_number":2,"original_packet_number":1,"frame":1170}` →
+  `failover_accounting confirmed_records:3` / 0 duplicate。
+- **门禁**（feimo，`9c05fc4` 树，`PYTHONDONTWRITEBYTECODE=1 bash scripts/check.sh`）：
+  **rc=0**，52 suite / 875 passed / 0 failed（含 fmt、clippy `-D warnings`、preauth
+  responder inventory 10 surfaces / 8 admission sites、治理与证据脚本）。随后只有
+  一个纯 docs 提交回填这条门禁记录，并在该树上复跑 docs 校验脚本。
 - 未改任何既有断言：`cargo test -p neko-cli --test probe reliable_udp` 24/24
   （22 个既有 + 2 个新增），`neko-cli --test preauth_rejection` 4/4，
   `neko-cli --bin` 123/123，`neko-session` 96/96，clippy `-D warnings` 干净。
