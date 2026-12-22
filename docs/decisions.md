@@ -2057,6 +2057,9 @@ offset 0。三条机制：
    输入包的额度（同一 ticket 的 hello + Noise-first 已占 2 个），且只有「第一条被
    Session 接受的 record」才释放它；`charge_input` 失败直接 `fail` 整个 server
    进程。加上客户端 PTO 后，一次乱序后的重传就足以把额度打满 → 比原来更糟。
+   最后这一点在 `e3b3dec` 上本身就是缺陷：任何已认证的 peer 只要在第 5 个
+   post-auth 数据报之前还没被接受过 record（乱序或重复即可），就能让 failover
+   server exit 2。所以 B2 不是可选加固，而是本次修复的必要部分。
 
 ### 决定
 
@@ -2108,6 +2111,10 @@ offset 0。三条机制：
      （与第一条被接受 Data 的清理完全相同；否则之后的 cached-Noise 重试会走
      `unwrap_or_else(fail)` 再次杀进程）、emit
      `udp_preauth_input_budget_exhausted`、`continue`（丢弃本数据报）。
+     该释放走的是既有路径：`preauth.release` 在 `usage.states == 0` 时
+     `sources.remove` 会带走该 source 的累计计数（`input_bytes` /
+     `input_packets` / `work_units` / `response_*`）——与「第一条被接受 Data」
+     触发的既有 release 完全相同，不是新面；本分支没有新增、重置或退还任何额度。
    - 不选 (a) 扩额度：那要新增/修改安全 policy 数值（`PreauthLimits::default()`
      是全局共用），超出本修复边界。
    - 不做任何 `rollback_input` / 退款：同一已认证 datagram 可重放，退款会制造白嫖
@@ -2128,20 +2135,40 @@ offset 0。三条机制：
 - 提交：`f78222e`（客户端初始阶段 PTO、服务端 typed 拒绝与 B2 (b)、
   `SessionRuntime::next_receive`、2 个 loopback relay 进程测试）、`b7806d5`（本条
   条目 + `docs/status.md` RSEC-001 事实补充）、`9c05fc4`（默认路径无新事件回归 +
-  USAGE 的 `--reliable-udp` duration 契约全文）。
-- **负控**（`e3b3dec` 源码 + 同一测试代码，feimo）：
-  `reliable_udp_initial_record_reorder_recovers_via_initial_pto` FAIL —— client
-  rc=2 `UDP delivery acknowledgement failed: "UDP delivery acknowledgement timeout"`；
-  `reliable_udp_initial_record_loss_stays_bounded_failure` FAIL —— 初始阶段 0 次
-  `r9_udp_pto_fired`。
-- **正控**（`f78222e`）：两个新测试 PASS（reorder：server 恰好一条
-  `udp_record_rejected`（`offset`:1170、`expected`:0、`reason`:`Protocol`），
-  该数据报无 DeliveryAck，client `r9_udp_pto_fired` + `r9_udp_retransmit_sent`
-  `frame`:1170，双方 rc=0，`confirmed_records:3` / 0 duplicate / 0 lost；
-  loss：client 在 `--duration` 处 rc=2，`r9_udp_pto_fired` ≥ 3，
-  `r9_udp_retransmit_sent` ≤ 3）。
-- 测试内 loopback UDP relay（无生产 seam）：交换或丢弃握手后第 3、4 个
-  client→server 数据报（即 record 0 / record 1）。
+  USAGE），`b64e368`（reviewer 跟进：B2 正控测试、relay 按密封长度判定 record +
+  `finish_server_with_stderr`、reorder/loss/no-loss 测试收口、USAGE 措辞）。
+- **负控**（`e3b3dec` 源码 + 同一最终测试代码，feimo）：
+  - `reliable_udp_initial_record_reorder_recovers_via_initial_pto` FAIL —— client
+    rc=2 `UDP delivery acknowledgement failed: "UDP delivery acknowledgement timeout"`；
+  - `reliable_udp_initial_record_loss_stays_bounded_failure` FAIL —— 初始阶段 0 次
+    `r9_udp_pto_fired`；
+  - `reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive` FAIL ——
+    server exit 2，stderr `neko: pre-auth retained-owner input rejected`。
+- **正控**（`b64e368`，feimo）：三个新测试 PASS，双方 rc 0。
+  - reorder：server 恰好一条 `udp_record_rejected`（`offset`:1170、`expected`:0、
+    `reason`:`Protocol`）；该数据报无 packet ACK / DeliveryAck
+    （`udp_packet_ack_sent` 与 `udp_delivery_ack_sent` 各 3 条，对应 offset 0、
+    重传的 1170、未跟踪的 2340）；client `r9_udp_pto_fired` +
+    `r9_udp_retransmit_sent`（`frame`:1170、新 PN），`confirmed_records:3` /
+    0 duplicate / 0 lost。
+  - loss（A4）：client 在 `--duration` 处 rc=2（elapsed ≥ 3 s），
+    `r9_udp_pto_fired` ≥ 3；`r9_udp_retransmit_sent` **恰好 2** 条（PTO 1、2 各重发
+    一次 frame 1170，PN 2/3；PTO 3 把 cwnd 塌缩到 2400 后 `can_send(1250)` 拒绝）。
+  - budget（B2）：server `udp_retained_input_charged` ×2 → `udp_record_rejected`
+    （offset 1170）→ `udp_preauth_input_budget_exhausted
+    {"ciphertext_bytes":1250,"released":true}`（第 5 个 post-auth 包，即 record 0
+    被丢弃）→ 之后每条被接受 record 一条 packet ACK + DeliveryAck（seq 0/1/2）→
+    `tcp_delivery_ack_sent offset:2340` → `failover_server_ok session=7001 records=3
+    application_bytes_total=3510`；client `r9_udp_pto_fired
+    {"deadline_us":1000034,"fired_at_us":1006396,"pto_count":1}` →
+    `r9_udp_retransmit_sent {"packet_number":2,"original_packet_number":0,"frame":0}`
+    与 `{"packet_number":3,"original_packet_number":1,"frame":1170}` →
+    `failover_accounting confirmed_records:3` / 0 duplicate。转发的重复 record 1 是
+    同一 AEAD 序号，`open_unreliable` 在解码前由 replay window 拒掉（作为第 4 个
+    输入包计费，但不产生 `udp_record_rejected`）。
+  - no-loss（A5）：`reliable_udp_failover_settles_packet_acks_to_zero_in_flight`
+    断言无 `r9_udp_pto_fired` / `r9_udp_retransmit_sent`（连续 3 次通过）。
+  - 稳定性：三个新测试各连续 3 轮全绿（每轮合计 ~19.3 s）。
 - 正控原始诊断（reorder，feimo）：server `udp_retained_input_charged` ×2 →
   `udp_record_rejected {"stream":1,"offset":1170,"len":1170,"expected":0,"reason":"Protocol"}`
   → `udp_delivery_ack_sent seq:0`（offset 0 先被确认）→ `seq:1`（重传副本）→
@@ -2149,16 +2176,24 @@ offset 0。三条机制：
   {"deadline_us":6110,"fired_at_us":7523,"pto_count":1}` → `r9_udp_retransmit_sent
   {"packet_number":2,"original_packet_number":1,"frame":1170}` →
   `failover_accounting confirmed_records:3` / 0 duplicate。
-- **门禁**（feimo，`9c05fc4` 树，`PYTHONDONTWRITEBYTECODE=1 bash scripts/check.sh`）：
-  **rc=0**，52 suite / 875 passed / 0 failed（含 fmt、clippy `-D warnings`、preauth
-  responder inventory 10 surfaces / 8 admission sites、治理与证据脚本）。随后只有
-  一个纯 docs 提交回填这条门禁记录，并在该树上复跑 docs 校验脚本。
-- 未改任何既有断言：`cargo test -p neko-cli --test probe reliable_udp` 24/24
-  （22 个既有 + 2 个新增），`neko-cli --test preauth_rejection` 4/4，
-  `neko-cli --bin` 123/123，`neko-session` 96/96，clippy `-D warnings` 干净。
-- `USAGE` 契约：`--reliable-udp` 时 server `--duration` 必须大于 client
-  `--duration`（加 TCP replay ~80 ms/record 与握手）；默认对称 duration 下
-  `--reliable-udp` 对任何 count 都会先让服务端到期。
+- 测试内 loopback UDP relay（无生产 seam）：按**密封长度**（`--bytes 1170` ⇒ 1250 B）
+  识别 record 数据报，按 record 序号交换 / 重复 / 丢弃；握手数据报（hello、Noise
+  first、慢机重试）不参与编号。
+- **门禁**（feimo，`b64e368` 树，`PYTHONDONTWRITEBYTECODE=1 bash scripts/check.sh`）：
+  **rc=0**，52 suite / 876 passed / 0 failed（含 fmt、clippy `-D warnings`、preauth
+  responder inventory 10 surfaces / 8 admission sites、治理与证据脚本）。随后只有一
+  个纯 docs 提交回填这条记录与上述证据，并在该树上复跑 docs 校验脚本。
+- 未改任何既有断言：`cargo test -p neko-cli --test probe reliable_udp` **26/26**
+  （过滤口径：20 个既有 `reliable_udp_*` + 2 个 `lab_reliable_udp_*` + 3 个新增
+  `reliable_udp_initial_*` + 1 个 `default_failover_path_emits_no_reliable_udp_events`）；
+  `neko-cli --test preauth_rejection` 4/4，`neko-cli --bin` 123/123，
+  `neko-session` 96/96，clippy `-D warnings` 干净。既有测试零删改：本分支对
+  `probe.rs` 相对 `e3b3dec` 只有新增行（824 added / 0 deleted）。
+- `USAGE` 契约：`--reliable-udp` 下 server `--duration` 必须晚于 client 结束——
+  non-AHF（不含 `--migration-back`）> client duration + replay ~80 ms/每条剩余记录
+  + 握手；带 `--automatic-health-failover` ≥ 2×client + ~3–4 s；默认对称 duration
+  下服务端先到期。`--migration-back`（AHF）下 settle 初始 `drained_after_zero` 为
+  true、in_flight 归零即退，不等满 deadline，是「任何 count 都失败」的反例。
 
 ### 回滚
 
