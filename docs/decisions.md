@@ -2033,3 +2033,123 @@ D068 的 64 MiB / 2 GiB 边界断言全部原样。新增一条显式的回收�
 
 删去两个回收 API、`released_receive` / `released_send` 状态与事件环形即可回到
 2026-12-21 前的行为；默认路径不经过这些代码。
+
+## 2026-12-22 — D079：reliable-UDP 初始阶段 PTO 重传、服务端乱序 typed 拒绝与保留预认证额度耗尽的有界拒绝（W7 r1 缺陷）
+
+**Status: Accepted**
+
+### 问题
+
+`docs/bench/evidence-gaps-20261222.md` §1.1（W7 r1，main `e3b3dec`）的实测：
+`failover --reliable-udp --count 64 --bytes 1170`（无 `--automatic-health-failover`）
+在公网一次乱序下，client 10.12 s rc=2
+`UDP delivery acknowledgement failed: "UDP delivery acknowledgement timeout"`，
+server 25 s `failover timeout`。server 确实收到了两条数据报（没丢），但只 ack 了
+offset 0。三条机制：
+
+1. 客户端初始两条可靠记录（record 0/record 1）各 `on_packet_sent` + `send_to`
+   一次，随后 `while !outstanding.is_empty()` 等待循环没有 PTO 重传：`due_pto_probe`
+   唯一调用点在 `--automatic-health-failover` 的 post-return 块里。
+2. 服务端对 `SessionRuntime::receive` 返回 `Protocol`（不连续 offset，即乱序）的
+   record 整段跳过：不 `on_packet_received`、不发 packet ACK / DeliveryAck，也没有
+   任何诊断，日志无法区分「被拒」和「没收到」。
+3. 该流已经过 Noise 认证并做了同 peer 校验，但 retains 的预认证 ticket 只有 4 个
+   输入包的额度（同一 ticket 的 hello + Noise-first 已占 2 个），且只有「第一条被
+   Session 接受的 record」才释放它；`charge_input` 失败直接 `fail` 整个 server
+   进程。加上客户端 PTO 后，一次乱序后的重传就足以把额度打满 → 比原来更糟。
+
+### 决定
+
+1. **客户端初始阶段 PTO**（`crates/neko-cli/src/main.rs` `failover_client`）
+
+   - `while !outstanding.is_empty()` 的阻塞接收 deadline clamp 到
+     `min(application_deadline, recovery_epoch + next_pto_deadline_us(1_000, 0))`
+     （与 post-return owner 同一只读查询形状）。`recv_udp_delivery_ack` 内部
+     `if now >= deadline` 仍是唯一超时出口，100 ms tick 语义不变。
+   - clamp 先于 application deadline 到期时，调用方以 `Instant::now() <
+     application_deadline` 判定这是 PTO 唤醒（不是终态超时）：`now_us` 用
+     `recovery_epoch.elapsed().as_micros()`（与首次发送同钟）；`due_pto_probe`
+     触发后逐帧重新 `seal_unreliable` 取新 PN、`admit_retransmit`（按 re-sealed
+     线缆长度过 `can_send`）、`send_to` 失败则 `abandon_retransmit` 且不 emit 正
+     证据，成功 emit `r9_udp_pto_fired` / `r9_udp_retransmit_sent`
+     （`original_packet_number` = 首发送 PN，`packet_number` = 新 PN，`frame` =
+     record offset）。
+   - 探针帧只在 `outstanding` 里按 `r.offset == frame.0 && r.data.len() ==
+     plaintext.len()` 绑定 record；找不到（已被 DeliveryAck 消费）就跳过，不按位置
+     猜、不 unwrap。
+   - guard 选「无条件」：`--reliable-udp` 下 rt Some 即生效，不要求
+     `--automatic-health-failover`。理由：初始两条记录的 Recovery 归属与 AHF 无关；
+     AHF 下保住 UDP 也避免把一次乱序误判成 UDP 健康失败。AHF 的降级分支（
+     `r9_udp_ack_deadline_elapsed` + `unacked_retained_records` 排序）、
+     `phase_budget` / `replay_deadline` 全部未改；无丢包路径不产生额外发送（carrier
+     ACK 归零 in_flight 后 clamp 回到 application deadline）。
+   - 已知界（如实记录，别宣称 PTO 救回所有丢包）：`pto_probe()` 在
+     `PERSISTENT_CONGESTION_PTO_THRESHOLD = 3` 时把 Reno 窗口塌缩到 2×MSS = 2400。
+     1170 B 载荷（1250 B 线缆包）下，2 份副本在飞时 `can_send(1250)` 即拒绝新的
+     重传副本（实测最多 2 次 `r9_udp_retransmit_sent`）；`r9_udp_pto_fired` 仍按
+     `pto_count` 指数退避继续触发（它推进退避，停掉会让 deadline 停在过去），直到
+     application deadline 成为更早的界 → 普通有界失败 rc=2。小载荷（如 16 B /
+     96 B 线缆包）下 2×MSS 仍能准入，重传次数由退避与 duration 决定。
+
+2. **服务端乱序 typed 拒绝**（`failover_server`）
+
+   - `SessionRuntime::receive` 返回 Err 时 emit 一条
+     `udp_record_rejected`：`stream` / `offset` / `len` / `expected` /
+     `reason`。`expected` 是新增只读访问器 `SessionRuntime::next_receive(stream)`
+     给出的下一个连续 offset；`reason` 区分 `Protocol`（乱序/不连续）与其他 Err。
+   - 被拒的数据报仍然不 `on_packet_received`、不发 packet ACK / DeliveryAck；
+     Ok 分支的既有诊断（`udp_datagram_received`、`udp_retained_input_charged` 等）
+     与语义未动；非 `--reliable-udp` 路径行为不变。
+
+3. **保留预认证额度耗尽 = 有界拒绝（reviewer B2 选 (b)）**
+
+   - `charge_input(admission, n, 4096)` 失败时：释放该 retained owner
+     （`handshake_admission.take()` + `preauth.release`）、清 `handshake_cache`
+     （与第一条被接受 Data 的清理完全相同；否则之后的 cached-Noise 重试会走
+     `unwrap_or_else(fail)` 再次杀进程）、emit
+     `udp_preauth_input_budget_exhausted`、`continue`（丢弃本数据报）。
+   - 不选 (a) 扩额度：那要新增/修改安全 policy 数值（`PreauthLimits::default()`
+     是全局共用），超出本修复边界。
+   - 不做任何 `rollback_input` / 退款：同一已认证 datagram 可重放，退款会制造白嫖
+     或重置预算的路径，直接击穿 RSEC-001。
+   - 为什么最小且不可滥用：该分支在 `if let Some((ref mut ss, peer)) = secure`
+     内，是已通过 Noise 认证且同 peer 校验的对端。真正预认证流量（hello、Noise
+     first、重复 Noise、任何 garbage）仍在同一 ticket 的 4 包额度内计费、且失败
+     即 terminal（`reject_state`）——额度上限与 fail-closed 性质不变。这里只是把
+     「已认证流量的额度耗尽」由「杀进程」改为「拒绝本包 + 释放 owner」。释放后的
+     后续数据报与「第一条被接受 Data 之后」处于同一状态（不计费、直接
+     `open_unreliable`），这不是新能力：这类对端本来发一条按序 Data 就能让 owner
+     释放。
+   - 代价：额度耗尽那一刻的那一条数据报被丢弃，客户端靠下一次 PTO 重传恢复（至多
+     多等一个 PTO 退避窗口）。
+
+### 证据
+
+- 实现提交：`f78222e`（客户端初始阶段 PTO、服务端 typed 拒绝与 B2 (b)、
+  `SessionRuntime::next_receive`、`USAGE` 的 `--reliable-udp` duration 契约、
+  2 个 loopback relay 进程测试）。门禁结果由随后的 docs 提交回填。
+- **负控**（`e3b3dec` 源码 + 同一测试代码，feimo）：
+  `reliable_udp_initial_record_reorder_recovers_via_initial_pto` FAIL —— client
+  rc=2 `UDP delivery acknowledgement failed: "UDP delivery acknowledgement timeout"`；
+  `reliable_udp_initial_record_loss_stays_bounded_failure` FAIL —— 初始阶段 0 次
+  `r9_udp_pto_fired`。
+- **正控**（`f78222e`）：两个新测试 PASS（reorder：server 恰好一条
+  `udp_record_rejected`（`offset`:1170、`expected`:0、`reason`:`Protocol`），
+  该数据报无 DeliveryAck，client `r9_udp_pto_fired` + `r9_udp_retransmit_sent`
+  `frame`:1170，双方 rc=0，`confirmed_records:3` / 0 duplicate / 0 lost；
+  loss：client 在 `--duration` 处 rc=2，`r9_udp_pto_fired` ≥ 3，
+  `r9_udp_retransmit_sent` ≤ 3）。
+- 测试内 loopback UDP relay（无生产 seam）：交换或丢弃握手后第 3、4 个
+  client→server 数据报（即 record 0 / record 1）。
+- 未改任何既有断言：`cargo test -p neko-cli --test probe reliable_udp` 24/24
+  （22 个既有 + 2 个新增），`neko-cli --test preauth_rejection` 4/4，
+  `neko-cli --bin` 123/123，`neko-session` 96/96，clippy `-D warnings` 干净。
+- `USAGE` 契约：`--reliable-udp` 时 server `--duration` 必须大于 client
+  `--duration`（加 TCP replay ~80 ms/record 与握手）；默认对称 duration 下
+  `--reliable-udp` 对任何 count 都会先让服务端到期。
+
+### 回滚
+
+删去客户端初始循环的 clamp + PTO 臂、服务端 `rejected_reason` /
+`udp_record_rejected` 与额度耗尽释放分支即可回到 `e3b3dec` 行为；非
+`--reliable-udp` 路径不经过这些代码。
