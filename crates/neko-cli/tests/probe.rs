@@ -10648,13 +10648,15 @@ fn reliable_udp_handshake_survives_deterministic_response_drops() {
 
 #[test]
 fn reliable_udp_handshake_survives_lossy_loopback() {
-    // D082 F1: deterministic 20% bidirectional loss across three seeds (11 is
-    // the seed that failed in the reliable-UDP loss probe). The loss applies
-    // until both handshake replies have been forwarded — the D082 F1 scope.
-    // Every retry is charged; the bounded 450 ms / 4000 ms handshake and the
-    // 2000 ms UDP pre-auth idle window keep the ticket alive across lost
-    // flights.
-    for seed in [11u64, 12, 7] {
+    // D082 F1: deterministic 20% bidirectional loss across three seeds. Seed
+    // 5 is the negative control: on 3ed0d94 the base client sends three hellos
+    // inside this same relay and ends in `UDP Noise timeout` (the 4-packet
+    // ticket is spent mid-handshake); 11 and 12 are the G11 loss20 seeds. The
+    // loss applies until both handshake replies have been forwarded — the
+    // D082 F1 scope. Every retry is charged; the bounded 450 ms / 4000 ms
+    // handshake and the 2000 ms UDP pre-auth idle window keep the ticket alive
+    // across lost flights.
+    for seed in [5u64, 11, 12] {
         let r = run_failover_over_relay(RelayRun {
             name: &format!("d082-loss20s{seed}"),
             fault: UdpRelayFault {
