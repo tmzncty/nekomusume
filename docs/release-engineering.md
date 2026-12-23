@@ -106,7 +106,9 @@ review, not a release approval, and not a production claim.
   tool path is emitted, so regeneration on another machine is byte-identical
   (checked with `--check` on a second host; wired into `scripts/check.sh`).
 - **Committed artifact.** `docs/release/nekomusume-0.1.0.cdx.json`
-  (79 components at the recorded commit, CycloneDX 1.5). Regenerate/verify:
+  (79 components, CycloneDX 1.5, sha256
+  `38e731292161c3f175fbbc6042fb24f6fce4af9d69f3bb0bf7a7d630e813bc56`; the same
+  sha256 was produced on two hosts). Regenerate/verify:
 
 ```sh
 python3 scripts/release/generate-sbom.py --output docs/release/nekomusume-0.1.0.cdx.json
@@ -119,15 +121,21 @@ python3 scripts/release/generate-sbom.py --check  docs/release/nekomusume-0.1.0.
 
 ### Reproducible metadata
 
-- `scripts/release/reproducibility-test.sh` on the recorded commit:
-  `SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)`, two clean
-  `build-package.sh` runs, equal archive sha256, partial-tar/regression
-  checks passed (`package-reproducibility-ok archive_sha256=<see evidence JSON>`).
-- The same two-build equality was checked for `aarch64-unknown-linux-gnu`
-  (`TARGET=...` twice from the same commit); both `*.build.json` files record
-  `schema: nekomusume.release-build-evidence.v1`, `git_commit`,
-  `source_date_epoch`, `archive_sha256`, `binary_sha256`, and the claim string
-  "bounded research package; not an RC; production remains blocked".
+At recorded commit `f6b0406` (`SOURCE_DATE_EPOCH=1798041215`, rustc 1.98.0
+`88d9e12ae`, aarch64 linker `aarch64-linux-gnu-gcc` 13.3.0, GNU tar 1.35,
+gzip 1.12) each target was built twice from the same clean tree:
+
+| target | archive sha256 | binary sha256 | two builds equal |
+|---|---|---|---|
+| x86_64-unknown-linux-gnu | `d07400343b35ce417e954df02ba6851d4e0e97e1546d47f5ee14d1b269046efe` | `6b6812c47e5ac7d2967fd8078fef089f43bd3a9a3f3877a2fa6586b6fcb2d99f` | yes |
+| aarch64-unknown-linux-gnu | `aefb57cf3c5c97c7bc1768a37669a76485100fdcab7438785ee69d8c16bffe5a` | `a70a746b2c3d3920ebb99f62375b0b85ea945e8d8243a6a941c77fcd9c098d63` | yes |
+
+- `scripts/release/reproducibility-test.sh` on that commit:
+  `package-reproducibility-ok archive_sha256=d0740034…` (two clean
+  `build-package.sh` runs, equal hash, partial-tar/regression checks passed).
+- Both `*.build.json` files record `schema: nekomusume.release-build-evidence.v1`,
+  `git_commit`, `source_date_epoch`, `archive_sha256`, `binary_sha256`, and the
+  claim string "bounded research package; not an RC; production remains blocked".
 - Equal hashes are evidence for the same source, toolchain, target and
   environment only; cross-environment (different rustc/container) reproducibility
   and pinned compiler/linker provenance remain open.
