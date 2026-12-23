@@ -2603,6 +2603,10 @@ G5（72 h soak 授权）一个明确裁定：**v1 以 research / alpha 姿态发
   `scripts/release/*` 门禁脚本。
 - **未做/未决**：aarch64 跨构建与执行证据、跨环境可复现（不同 rustc/容器）、state
   schema 迁移策略（无状态迁移）、service-manager 沙箱——发布时如实列为未做。
+- **后续 pointer（不改上文）：** G9 落地后，aarch64 交叉构建 + qemu-user 执行、SBOM
+  （`docs/release/nekomusume-0.1.0.cdx.json`）与可复现元数据证据见
+  `docs/release/g9-evidence.json` 与 `docs/release-engineering.md` § “G9 v1
+  release-engineering evidence (2026-12-23)”（PR #35 → `65070bf`）。
 
 ### G10 — IPv6：v1 范围含 IPv4 + IPv6；有第一条真路径的矩阵实测
 
