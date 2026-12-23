@@ -181,6 +181,12 @@ fn handshake_server(
     negotiation
         .admit_data()
         .map_err(|_| "data admission denied")?;
+    // Same restore as `periodic::handshake_server`: the handshake's
+    // `bound_stream_to_deadline` widened the read timeout to the remaining
+    // run budget; post-auth `read_until` deadlines need the 100 ms poll.
+    stream
+        .set_read_timeout(Some(crate::periodic::READ_POLL_TIMEOUT))
+        .expect("read poll timeout");
     Ok(secure)
 }
 
@@ -223,7 +229,7 @@ pub(super) fn server(args: &[String]) {
             Ok((mut stream, _peer)) => {
                 apply_f1_nodelay(&stream);
                 stream
-                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .set_read_timeout(Some(crate::periodic::READ_POLL_TIMEOUT))
                     .unwrap();
                 let deadline = start + cfg.duration;
                 match handshake_server(&mut stream, &mut framed, deadline, &id, policy.clone()) {
@@ -418,7 +424,7 @@ pub(super) fn client(args: &[String]) {
         .unwrap_or_else(|_| fail("connect failed"));
     apply_f1_nodelay(&stream);
     stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
+        .set_read_timeout(Some(crate::periodic::READ_POLL_TIMEOUT))
         .unwrap();
     let mut framed = FramedReader::new(PROCESS_FRAME_MAX + 128);
     let mut secure = crate::periodic::handshake_client(
@@ -667,7 +673,7 @@ fn server_multi(cfg: &BulkConfig, args: &[String]) {
             Ok((mut stream, _peer)) => {
                 apply_f1_nodelay(&stream);
                 stream
-                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .set_read_timeout(Some(crate::periodic::READ_POLL_TIMEOUT))
                     .unwrap();
                 let mut framed = FramedReader::new(PROCESS_FRAME_MAX + 128);
                 match handshake_server(&mut stream, &mut framed, deadline, &id, policy.clone()) {
@@ -891,7 +897,7 @@ fn client_multi(cfg: &BulkConfig, args: &[String]) {
             .unwrap_or_else(|_| fail("connect failed"));
         apply_f1_nodelay(&stream);
         stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
+            .set_read_timeout(Some(crate::periodic::READ_POLL_TIMEOUT))
             .unwrap();
         let mut framed = FramedReader::new(PROCESS_FRAME_MAX + 128);
         let secure = crate::periodic::handshake_client(
