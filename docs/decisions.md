@@ -2525,3 +2525,122 @@ G5（72 h soak 授权）一个明确裁定：**v1 以 research / alpha 姿态发
 **回滚。** 删除本条、`docs/bench/hy2-20261223.md`、`standing-vps-lab-authorization.md`
 §9（与 §5 的指针注）、`status.md` 的 D083 指针即可回到 `d1dbcaa` 的文档状态；无代码
 依赖、无行为变化。
+## 2026-12-23 — D082：UDP 预认证按 carrier 档案 + 有界握手重试 + reliable-UDP 丢包结算（F1/F2/F3）
+
+**Status: Accepted（实现见 `fix/reliable-udp-loss-settlement`）**
+
+**问题（G11 / G5 探针，base `3ed0d94`）。** reliable-UDP failover 在三类自然
+网络条件下失败，且失败点都在**协议参数/重试节奏**上，不是线或会话语义：
+
+1. **延迟**：客户端握手每 100 ms 重发一次（每 phase 至多 20 次），单程 100–200 ms
+   路径上每个 flight 被收费 2–3 次；对端 UDP 预认证票据每票只有 4 个输入包
+   （hello + Noise-first 就占 2 个），握手期第 5 个输入包 `charge_input` 失败 →
+   ticket 立即终止、`secure`/`handshake_cache`/guard 一起清空；客户端仍可能收到
+   在途的 Noise response 并本地完成握手，但随后的 Data 既无 ACK 也无重试，最终
+   `UDP delivery acknowledgement timeout`。同一条 4 输入票还带 1000 ms idle：
+   一次重传间隔（450 ms）内的两次连续丢失就足以让 ticket 过期
+   （`udp_preprogress_expired`）。
+2. **丢包**：20% 双向丢包（seed 11/5 等）在握手期即把 4 输入票耗尽，客户端以
+   `UDP Noise timeout` 失败。
+3. **结算**：初始循环把两条 reliable-owned record 的逻辑 `DeliveryAck` 收齐后
+   退出；settlement 循环的阻塞接收 deadline 直接等于 `settle_deadline`
+   （`application_deadline`）。服务端 `Carrier packet ACK` 丢失一个 / 一次 ⇒
+   `rt.in_flight() > 0` 一直等到 deadline 才醒，结果落成
+   `r9_udp_settlement_incomplete` 并 `fail` —— 即使在
+   `--automatic-health-failover` 下也不交给 health/failover。
+
+**决定（三条，均只改客户端参数/重试节奏与预认证按 carrier 的档案，不改
+wire/协议/`RuntimeLimits`/`delivery_ack` 语义，默认路径行为不变）。**
+
+### F1：有界 UDP 客户端握手 + UDP 预认证档案
+
+- **客户端**：`failover_client` 与 `fresh_udp_handshake_recovery` 共用一个
+  `udp_client_handshake` helper：**450 ms 常数重发**（不递增），整次握手（协商 +
+  Noise 两阶段，从第一份 hello 发送前起算）共用 **4000 ms deadline**；
+  `fresh_udp_handshake_recovery` 把调用方预算的剩余部分纳入 `min(now + 4000 ms,
+  now + budget)`，短 `--duration` 不会被固定 4000 ms 顶穿。Noise 接收循环先过滤：
+  与已接受协商响应字节相同的迟重发 selection 直接跳过；其它帧交给
+  `InitiatorHandshake::try_finish`（snow 0.10 在 `read_message` 失败时恢复
+  symmetric-state checkpoint，被拒帧不终结 initiator 状态），拒绝则忽略并继续
+  等真响应，不再 `fail("UDP authentication failed")`。每次重发仍是一份正常
+  的 hello / Noise-first 数据报。
+- **服务端（按 carrier 的预认证档案）**：
+  - `PreauthLimits::UDP_RETRY`：每票 `max_input_packets = 12`、
+    `max_response_packets = 12`；字节天花板不变（输入 8192、响应 2048，3×
+    放大不变）。`PreauthLimits::default()` 仍为 4/4（TCP 及所有其他面）。
+  - `PreauthCarrierProfile::UDP`：`idle_timeout_ms = 2000`（4 × 450 ms = 1800 ms
+    的连续丢失仍留在 idle 窗内）、`max_lifetime_ms = 5000`（不变）、
+    `response_packets_per_source = 12`。档案落在 5 个 site：`live()` 的
+    idle/lifetime、`charge_response_checked` 的 idle/lifetime、同函数的
+    per-source 响应包数（crypto:2563 一带的 `charge_response_checked` 检查）、
+    `expire_states` 的 idle/lifetime，以及 `admit_state_with_profile` 的默认
+    （无档案 `admit_state` 仍 1000 ms idle）。档案校验：
+    `0 < profile.idle ≤ profile.max_lifetime ≤ ProcessPreauthLimits::max_lifetime_ms`，
+    `1 ≤ response_packets_per_source ≤ max_response_packets_per_window`；
+    越界 fail-closed。**进程级 per-source / window 上限共享且不变**。
+  - `--test-udp-preauth-idle-ms <1..=5000>`：failover-server 的测试专用有界
+    seam，只降 UDP 档案的 idle 窗（pending ticket 与 post-auth 的 retained
+    ticket 是同一 `ProcessPreauthState`，一个覆盖同时管住两者）；省略即 2000 ms。
+    既有两个 pre-progress 过期回归（1200 / 1500 ms 首 Data 延迟）显式传 1000，
+    即把 D082 前的 1000 ms 边界变成显式、可重复的测试前提。
+  - 重复判定（`datagram == pending_state.hello`、cached Noise 重发）保持在
+    `charge_input` **之后**：字节相同的重放每次仍计 1 输入（被响应时再计 1 响应），
+    只省分类/加密工作，不免费、不退费、不绕过预算。同源重放 12 次后第 13 个
+    `charge_input` 被拒且票终态（unit：`udp_same_source_replay_is_charged_and_terminalized_after_twelve`）。
+- **为什么是 12**：450 ms 重发 + 4000 ms 两阶段共享的 deadline 总共最多 9 个
+  flight（0, 450, …, 3600 ms）；正常 2 个数据报完成，3 次连续丢失后 6 个——12
+  覆盖丢 2×selection + 2×noise 的确定性回归（3 hello + 3 Noise-first = 6）并留出
+  余量，且不超过「一票在 idle 窗内可收费」的保守上界；不发明其它新上限，唯一新数字来自 D082 授权的 12
+  与 450/4000 ms、2000 ms idle（均为既有 4 包/1000 ms 边界的常数倍，字节可能不变）。
+
+### F2：settlement 阶段接上 PTO
+
+- `r9_udp_fire_pto` helper 统一「due PTO → `r9_udp_pto_fired`（`seq=0`、
+  `deadline_us/fired_at_us/pto_count` 不变）→ 按 FrameId offset + payload 长度
+  绑定记录 → 新鲜 PN 重新 seal → `admit_retransmit` → `send_to` → 成功后发
+  `r9_udp_retransmit_sent`」。初始循环与 settlement 循环共用它（初始传入仍
+  outstanding 的集合，settlement 时 `outstanding` 已空、传 `records`，由 probe
+  的 FrameId + 长度唯一绑定）。
+- settlement 的阻塞等待采用和初始循环相同的 PTO clamp：`wait_deadline =
+  min(settle_deadline, epoch + next_pto_deadline_us)`；只有
+  `Err("UDP delivery acknowledgement timeout") if now < settle_deadline` 进入
+  PTO 分支，其他 `Err` 保持 `break`。`drained_after_zero`、`settle_deadline =
+  application_deadline`、H-R9-034 final drain 均不动（in_flight == 0 时
+  `next_pto_deadline_us` 为 `None`，clamp 自然回落 `settle_deadline`）。
+
+### F3：AHF × reliable-UDP 结算未完成降级到 health/failover（仅 AHF）
+
+- `r9_udp_settlement_incomplete` 照旧 emit。**非 AHF 仍 `fail`
+  （fail-closed）**；仅 `--automatic-health-failover` 下不再 terminal：
+  `records[0..2]` 中 `offset >= delivery.confirmed_watermark(StreamId(1))`
+  且不在 `unacked_retained_records`（按 stream+offset 去重）者补入同一集合，
+  再走既有 `track_uncertain` → warm/cold promotion → TCP replay 路径。
+  在 settlement 点 `pending_acks` 被 M-R9-008 强制为空，`offset >= watermark`
+  与 `confirmed_acks` 等价。H-R9-010 注释改写：保留集只按 uncertain 记账、绝不算
+  settled，服务端 SessionRuntime 精确重复去重保证 UDP 已送达的 record 只计一次。
+- 未改：health 窗口的 permitted-progress 只认 `records[1]` 的 DeliveryAck
+  （F4，既有行为）；结算前 M-R9-008 不变量；`--automatic-health-failover` 之外的
+  controlled-stop 路径。
+
+**证据（feimo，`CARGO_TARGET_DIR=/media/tmzn/DATA5/neko-target`）。** 新增/改动的
+回归见 `crates/neko-cli/tests/probe.rs`（`reliable_udp_handshake_survives_loopback_delay`
+100+150 ms、`…_deterministic_response_drops` 丢 2×selection + 2×noise、`…_lossy_loopback`
+20% 双向 × 3 seeds、`…_settlement_pto_recovers_lost_carrier_packet_acks` 丢 s2c 第
+1/3 个 post-auth 帧、`…_incomplete_settlement_fails_over_under_ahf`；
+`…_initial_record_reorder_over_preauth_budget_stays_alive` 改为第 12 个仍收、第
+13 个才 `udp_preauth_input_budget_exhausted`；两个 pre-progress 过期回归显式
+`--test-udp-preauth-idle-ms 1000`）与 `crates/neko-crypto/src/lib.rs` /
+`crates/neko-cli/src/preauth.rs` 的单测（`PreauthLimits::UDP_RETRY` 12/12、
+`PreauthCarrierProfile::UDP` 2000/5000/12、TCP 1000/4 对照、`try_finish` 垃圾
+read → 真 msg2 Ok → transport 互通）。负控：同一批新测试在 `3ed0d94` 上
+delay / drop2 / loss(seed 5) / ackdrop / ahf 全 FAIL（`UDP Noise timeout` 等），
+修复后全 PASS；同源计费边界单测在 `3ed0d94` 上失败。
+
+**不涵盖。** P1-1 的 `SessionRuntime` 历史有界化（D078，另一分支）；wire/协议
+字段、`RuntimeLimits`、`delivery_ack` 语义不变；`pad` / ICMP / 其它 carrier 不变；
+F4（health 窗口 permitted-progress 的 `records[1]` 认定）不动。
+
+**回滚。** 三条相对独立：F2/F3 在 `main.rs` 客户端；F1 客户端在
+`udp_client_handshake`、服务端在 `preauth.rs`/`neko-crypto` 的 profile 与
+`PreauthLimits::UDP_RETRY`。撤回本分支（或分段 revert 对应 commit）即回到
+`3ed0d94` 的 4 输入票 / 100 ms 重试 / 无 settlement PTO / 结算未完成必须 fail。
