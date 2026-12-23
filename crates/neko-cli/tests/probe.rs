@@ -10323,12 +10323,24 @@ fn udp_plpmtud_flag_off_sends_no_probe_and_refuses_oversize() {
 ///   server->client datagram the relay sees: 0 = negotiation selection,
 ///   1 = Noise response, 2.. = post-auth frames in server send order (for a
 ///   reliable-UDP record: Carrier packet ACK first, then Session DeliveryAck).
+/// - `drop_s2c_from` drops every server->client datagram whose ordinal is
+///   `>= n` (a tail drop that does not depend on how many retransmissions
+///   happen).
+/// - `duplicate_selection` re-sends the forwarded negotiation selection once
+///   more, right after it; `inject_after_selection` sends each byte slice to
+///   the client right after the selection. Both land in the client's Noise
+///   receive loop (the client stops reading between accepting the selection
+///   and sending its Noise-first), exercising the D082 Noise-phase frame
+///   pre-filter (`udp_noise_response_ignored`).
 struct UdpRelayFault {
     seed: u64,
     loss_percent_c2s: u32,
     loss_percent_s2c: u32,
     handshake_only_loss: bool,
     drop_s2c: &'static [usize],
+    drop_s2c_from: Option<usize>,
+    duplicate_selection: bool,
+    inject_after_selection: &'static [&'static [u8]],
     delay_c2s: Duration,
     delay_s2c: Duration,
 }
@@ -10382,7 +10394,9 @@ fn spawn_udp_impairment_relay(
                 let Some(peer) = client else { continue };
                 let ordinal = s2c_ordinal;
                 s2c_ordinal += 1;
-                if fault.drop_s2c.contains(&ordinal) {
+                if fault.drop_s2c.contains(&ordinal)
+                    || fault.drop_s2c_from.is_some_and(|from| ordinal >= from)
+                {
                     continue;
                 }
                 let lossy = !fault.handshake_only_loss || forwarded_s2c < 2;
@@ -10397,6 +10411,14 @@ fn spawn_udp_impairment_relay(
                     let _ = relay.send_to(&buf[..n], peer);
                 } else {
                     delayed.push((Instant::now() + fault.delay_s2c, buf[..n].to_vec(), peer));
+                }
+                if ordinal == 0 {
+                    if fault.duplicate_selection {
+                        let _ = relay.send_to(&buf[..n], peer);
+                    }
+                    for extra in fault.inject_after_selection {
+                        let _ = relay.send_to(extra, peer);
+                    }
                 }
             } else {
                 client.get_or_insert(from);
@@ -10555,6 +10577,9 @@ fn reliable_udp_handshake_survives_loopback_delay() {
             loss_percent_c2s: 0,
             loss_percent_s2c: 0,
             handshake_only_loss: false,
+            drop_s2c_from: None,
+            duplicate_selection: false,
+            inject_after_selection: &[],
             drop_s2c: &[],
             delay_c2s: Duration::from_millis(100),
             delay_s2c: Duration::from_millis(150),
@@ -10602,6 +10627,9 @@ fn reliable_udp_handshake_survives_deterministic_response_drops() {
             loss_percent_c2s: 0,
             loss_percent_s2c: 0,
             handshake_only_loss: false,
+            drop_s2c_from: None,
+            duplicate_selection: false,
+            inject_after_selection: &[],
             drop_s2c: &[0, 1, 3, 4],
             delay_c2s: Duration::ZERO,
             delay_s2c: Duration::ZERO,
@@ -10664,6 +10692,9 @@ fn reliable_udp_handshake_survives_lossy_loopback() {
                 loss_percent_c2s: 20,
                 loss_percent_s2c: 20,
                 handshake_only_loss: true,
+                drop_s2c_from: None,
+                duplicate_selection: false,
+                inject_after_selection: &[],
                 drop_s2c: &[],
                 delay_c2s: Duration::ZERO,
                 delay_s2c: Duration::ZERO,
@@ -10716,6 +10747,9 @@ fn reliable_udp_settlement_pto_recovers_lost_carrier_packet_acks() {
             loss_percent_c2s: 0,
             loss_percent_s2c: 0,
             handshake_only_loss: false,
+            drop_s2c_from: None,
+            duplicate_selection: false,
+            inject_after_selection: &[],
             drop_s2c: &[2, 4],
             delay_c2s: Duration::ZERO,
             delay_s2c: Duration::ZERO,
@@ -10797,6 +10831,9 @@ fn reliable_udp_incomplete_settlement_fails_over_under_ahf() {
             loss_percent_c2s: 0,
             loss_percent_s2c: 0,
             handshake_only_loss: false,
+            drop_s2c_from: None,
+            duplicate_selection: false,
+            inject_after_selection: &[],
             drop_s2c: &[],
             delay_c2s: Duration::ZERO,
             delay_s2c: Duration::ZERO,
@@ -10882,6 +10919,231 @@ fn reliable_udp_incomplete_settlement_fails_over_under_ahf() {
     );
     assert!(
         r.client_log.contains(r#""classification":"A""#),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.server_log
+            .contains("failover_server_ok session=7001 records=3 application_bytes_total=48"),
+        "{}",
+        r.server_log
+    );
+}
+
+#[test]
+fn reliable_udp_incomplete_settlement_retains_unconfirmed_reliable_record_under_ahf() {
+    // D082 F3 variant: --suppress-r9-ack (no Carrier packet ACK ever) AND the
+    // relay drops server->client datagram #3 onwards — ordinal 2 is record 0's
+    // Session DeliveryAck (offset 0, forwarded), ordinal 3 is record 1's
+    // DeliveryAck (offset 16, dropped) and every later frame is dropped too.
+    // Record 1 is never logically confirmed: the initial loop's ack-deadline
+    // arm retains it in `unacked_retained_records` (`session_outstanding:1`),
+    // then the settlement owner sees `in_flight > 0` with the watermark at 16
+    // and the F3 branch's `offset >= watermark` selection finds record 1
+    // already present — the (stream, offset) dedupe keeps exactly one entry.
+    // Both record 1 and the ordinary uncertain record (count - 2, offset 32)
+    // replay over TCP; nothing is duplicated or lost.
+    let r = run_failover_over_relay(RelayRun {
+        name: "d082-ahf-f3-dedupe",
+        fault: UdpRelayFault {
+            seed: 0,
+            loss_percent_c2s: 0,
+            loss_percent_s2c: 0,
+            handshake_only_loss: false,
+            drop_s2c: &[],
+            drop_s2c_from: Some(3),
+            duplicate_selection: false,
+            inject_after_selection: &[],
+            delay_c2s: Duration::ZERO,
+            delay_s2c: Duration::ZERO,
+        },
+        server_args: &["--suppress-r9-ack"],
+        client_args: &["--automatic-health-failover"],
+        count: "3",
+        bytes: "16",
+        server_duration: "15",
+        client_duration: "4",
+        client_timeout: Duration::from_secs(20),
+    });
+    assert!(
+        r.client_ok,
+        "client_err={} server={} server_err={} client={}",
+        r.client_err, r.server_log, r.server_err, r.client_log
+    );
+    assert!(r.server_ok, "{} {}", r.server_log, r.server_err);
+    // The ack-deadline arm retains exactly the one unconfirmed reliable record.
+    assert!(
+        r.client_log
+            .contains(r#""event":"r9_udp_ack_deadline_elapsed","seq":0,"session_outstanding":1"#),
+        "{}",
+        r.client_log
+    );
+    // Only record 0 was logically confirmed over UDP; record 1 never was.
+    assert_eq!(
+        r.client_log
+            .matches("\"event\":\"r9_udp_delivery_ack_validated\"")
+            .count(),
+        1,
+        "only record 0 (offset 0) may be confirmed over UDP: {}",
+        r.client_log
+    );
+    assert!(
+        r.client_log
+            .contains(r#""event":"r9_udp_delivery_ack_validated","seq":1,"ciphertext_bytes":86,"stream":1,"offset":0"#),
+        "{}",
+        r.client_log
+    );
+    // Settlement is incomplete (no Carrier ACK) yet the F3 branch does not
+    // fail under AHF; the dedupe keeps one entry for record 1.
+    assert!(
+        r.client_log
+            .contains("\"event\":\"r9_udp_settlement_incomplete\""),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        !r.client_log
+            .contains("\"event\":\"r9_udp_in_flight_settled\""),
+        "{}",
+        r.client_log
+    );
+    assert_eq!(
+        r.client_log
+            .matches("\"event\":\"udp_health_event\"")
+            .count(),
+        3,
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains("\"state\":\"failed\""),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log
+            .contains("carrier_event name=udp_health_failed"),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains(r#""fallback_class":"warm""#),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log
+            .contains(r#""promotion_gate":"warm_authenticated_resume""#),
+        "{}",
+        r.client_log
+    );
+    let replay_offsets: Vec<&str> = r
+        .client_log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"tcp_delivery_ack_validated\""))
+        .map(|l| {
+            l.split("\"offset\":")
+                .nth(1)
+                .and_then(|rest| rest.split(['}', ' ']).next())
+                .unwrap_or("?")
+        })
+        .collect();
+    assert_eq!(
+        replay_offsets,
+        ["16", "32"],
+        "record 1 (unconfirmed reliable-owned) plus record 2 (ordinary uncertain) replay once each: {}",
+        r.client_log
+    );
+    // udp_confirmed=1 (offset 0), uncertain/replayed=2 (offsets 16 and 32),
+    // confirmed=3: record 1 appears exactly once in the replay set (dedupe),
+    // and no record is duplicated, lost or conflicting.
+    assert!(
+        r.client_log.contains(r#""udp_confirmed_records":1,"udp_confirmed_bytes":16,"uncertain_records":2,"uncertain_bytes":32,"replayed_records":2,"replayed_bytes":32,"confirmed_records":3,"confirmed_bytes":48,"duplicate_records":0,"duplicate_bytes":0,"lost_records":0,"lost_bytes":0,"conflicting_records":0,"conflicting_bytes":0"#),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains(r#""classification":"A""#),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.server_log
+            .contains("failover_server_ok session=7001 records=3 application_bytes_total=48"),
+        "{}",
+        r.server_log
+    );
+}
+
+#[test]
+fn reliable_udp_handshake_ignores_late_selection_and_garbage_in_noise_phase() {
+    // D082 F1 noise-phase frame filter at the process level: right after the
+    // relay forwards the negotiation selection it re-sends the same selection
+    // once more (a late duplicate) and injects a garbage datagram. Both are
+    // queued in the client's socket while it builds the initiator, so the
+    // Noise receive loop reads them first: the duplicate selection matches
+    // `negotiation_response` and is skipped (`late_negotiation_response`); the
+    // garbage is offered to the reusable initiator, rejected, ignored
+    // (`not_noise_response`), and the real Noise response that follows is
+    // still accepted — the handshake succeeds.
+    let r = run_failover_over_relay(RelayRun {
+        name: "d082-noise-filter",
+        fault: UdpRelayFault {
+            seed: 0,
+            loss_percent_c2s: 0,
+            loss_percent_s2c: 0,
+            handshake_only_loss: false,
+            drop_s2c: &[],
+            drop_s2c_from: None,
+            duplicate_selection: true,
+            inject_after_selection: &[b"d082-not-a-noise-response"],
+            delay_c2s: Duration::ZERO,
+            delay_s2c: Duration::ZERO,
+        },
+        server_args: &[],
+        client_args: &[],
+        count: "3",
+        bytes: "16",
+        server_duration: "8",
+        client_duration: "5",
+        client_timeout: Duration::from_secs(12),
+    });
+    assert!(
+        r.client_ok,
+        "client_err={} server={} server_err={} client={}",
+        r.client_err, r.server_log, r.server_err, r.client_log
+    );
+    assert!(r.server_ok, "{} {}", r.server_log, r.server_err);
+    assert!(
+        r.client_log.contains(
+            r#""event":"udp_noise_response_ignored","seq":0,"reason":"late_negotiation_response""#
+        ),
+        "the late duplicate selection must be skipped in the Noise loop: {}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains(
+            r#""event":"udp_noise_response_ignored","seq":0,"reason":"not_noise_response""#
+        ),
+        "the garbage frame must be rejected and ignored in the Noise loop: {}",
+        r.client_log
+    );
+    assert_eq!(
+        r.client_log
+            .matches("\"event\":\"udp_noise_response_ignored\"")
+            .count(),
+        2,
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log
+            .contains("carrier_event name=udp_authenticated"),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains("failover_client_ok"),
         "{}",
         r.client_log
     );

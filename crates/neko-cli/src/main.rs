@@ -3763,11 +3763,15 @@ struct UdpClientHandshake {
 }
 
 /// One bounded recv wait on `socket` until `until`. A frame from any other
-/// peer is ignored; a timeout (or reaching `until`) returns `Ok(None)`.
+/// peer, or one longer than `limit` (the same per-phase frame ceiling the
+/// pre-D082 `fresh_udp_handshake_recovery` `exchange(req, limit)` enforced:
+/// `MAX_NEGOTIATION_FRAME` for the selection, `1024` for the Noise
+/// response), is ignored; a timeout (or reaching `until`) returns `Ok(None)`.
 fn udp_handshake_recv_until(
     socket: &UdpSocket,
     buf: &mut [u8],
     target: SocketAddr,
+    limit: usize,
     until: Instant,
 ) -> Result<Option<usize>, &'static str> {
     loop {
@@ -3779,7 +3783,7 @@ fn udp_handshake_recv_until(
             .set_read_timeout(Some(until - now))
             .map_err(|_| "UDP handshake receive failed")?;
         match socket.recv_from(buf) {
-            Ok((n, peer)) if peer == target => return Ok(Some(n)),
+            Ok((n, peer)) if peer == target && n <= limit => return Ok(Some(n)),
             Ok(_) => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 return Ok(None);
@@ -3820,7 +3824,9 @@ fn udp_client_handshake(
         }
         emit_diagnostic(args, "client", "udp_hello_sent", 0, "");
         let until = (Instant::now() + UDP_HANDSHAKE_RETRY).min(deadline);
-        if let Some(n) = udp_handshake_recv_until(socket, &mut buf, target, until)? {
+        if let Some(n) =
+            udp_handshake_recv_until(socket, &mut buf, target, MAX_NEGOTIATION_FRAME, until)?
+        {
             if let Some(diag) = diag.as_deref_mut() {
                 diag.event(args, "client_recv");
             }
@@ -3854,7 +3860,7 @@ fn udp_client_handshake(
             .send_to(&first, target)
             .map_err(|_| "UDP send failed")?;
         let until = (Instant::now() + UDP_HANDSHAKE_RETRY).min(deadline);
-        while let Some(n) = udp_handshake_recv_until(socket, &mut buf, target, until)? {
+        while let Some(n) = udp_handshake_recv_until(socket, &mut buf, target, 1024, until)? {
             let frame = &buf[..n];
             if frame == negotiation_response.as_slice() {
                 emit_diagnostic(

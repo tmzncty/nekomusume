@@ -2529,8 +2529,9 @@ G5（72 h soak 授权）一个明确裁定：**v1 以 research / alpha 姿态发
 
 **Status: Accepted（实现见 `fix/reliable-udp-loss-settlement`）**
 
-**问题（G11 / G5 探针，base `3ed0d94`）。** reliable-UDP failover 在三类自然
-网络条件下失败，且失败点都在**协议参数/重试节奏**上，不是线或会话语义：
+**问题（G11 / G5 探针，base `3ed0d94`）。** reliable-UDP failover 在自然网络
+条件下失败，失败点是**协议参数 / 重试节奏**与客户端 Noise 接收的**帧校验缺失**，
+不涉及 wire 或会话语义：
 
 1. **延迟**：客户端握手每 100 ms 重发一次（每 phase 至多 20 次），单程 100–200 ms
    路径上每个 flight 被收费 2–3 次；对端 UDP 预认证票据每票只有 4 个输入包
@@ -2548,9 +2549,20 @@ G5（72 h soak 授权）一个明确裁定：**v1 以 research / alpha 姿态发
    `rt.in_flight() > 0` 一直等到 deadline 才醒，结果落成
    `r9_udp_settlement_incomplete` 并 `fail` —— 即使在
    `--automatic-health-failover` 下也不交给 health/failover。
+4. **客户端 Noise 接收循环不校验帧（delay50 形态）**：`3ed0d94` 的
+   `failover_client` 与 `fresh_udp_handshake_recovery` 在 Noise 阶段对
+   `recv_from` 只判 `peer == target`，把**收到的第一个数据报**直接当作 Noise
+   response 交给 `InitiatorHandshake::finish(self)` —— `finish` 消费 `self`，
+   失败不可重试。抖动下迟到的重发协商 selection（服务端对重复 hello 回的字节
+   就是缓存的同一 selection）在 Noise 阶段到达时被当成 Noise response →
+   `finish` 失败 → 直接 `fail("UDP authentication failed")`，真正的 Noise
+   response 随后到达时已无 initiator 状态可用（见 `udp_client_handshake` 的
+   文档注释，main.rs:3736-3756）。
 
-**决定（三条，均只改客户端参数/重试节奏与预认证按 carrier 的档案，不改
-wire/协议/`RuntimeLimits`/`delivery_ack` 语义，默认路径行为不变）。**
+**决定（三条；不改 wire/协议/`RuntimeLimits`/`delivery_ack` 语义；
+**TCP 面**与进程级 / 默认限额不变，**UDP 面**按 carrier 档案 —— 全部 3 个
+UDP admission site：`server --transport udp`、`failover-server`、
+`endpoint-rebind-server`）。**
 
 ### F1：有界 UDP 客户端握手 + UDP 预认证档案
 
@@ -2562,12 +2574,20 @@ wire/协议/`RuntimeLimits`/`delivery_ack` 语义，默认路径行为不变）�
   与已接受协商响应字节相同的迟重发 selection 直接跳过；其它帧交给
   `InitiatorHandshake::try_finish`（snow 0.10 在 `read_message` 失败时恢复
   symmetric-state checkpoint，被拒帧不终结 initiator 状态），拒绝则忽略并继续
-  等真响应，不再 `fail("UDP authentication failed")`。每次重发仍是一份正常
-  的 hello / Noise-first 数据报。
+  等真响应（覆盖上面第 4 类：迟重发 selection 被跳过、其它非 Noise 帧被
+  `try_finish` 拒绝后忽略），不再 `fail("UDP authentication failed")`。每次
+  重发仍是一份正常的 hello / Noise-first 数据报；接收帧长按原 `fresh` 路径的
+  上限筛（协商 `MAX_NEGOTIATION_FRAME`、Noise response 1024）。
 - **服务端（按 carrier 的预认证档案）**：
   - `PreauthLimits::UDP_RETRY`：每票 `max_input_packets = 12`、
     `max_response_packets = 12`；字节天花板不变（输入 8192、响应 2048，3×
-    放大不变）。`PreauthLimits::default()` 仍为 4/4（TCP 及所有其他面）。
+    放大不变）。`PreauthLimits::default()` 仍为 4/4（TCP 面）。
+  - **作用域（per-carrier，不是 failover 专用）**：`admit_carrier(CarrierKind::Udp, …)`
+    在 `preauth.rs` 统一套用 `PreauthCarrierProfile::UDP` + `UDP_RETRY`，所以
+    全部 3 个 UDP admission site 生效 —— `server --transport udp`（main.rs:1033）、
+    `failover-server`（:2452）、`endpoint-rebind-server`（:6005）。三个 UDP 面
+    共用同一套有界握手/重发节奏，UDP 各面都受益；TCP 面（`server` /
+    `periodic-server` / failover TCP accept）与进程级 / 默认限额不变。
   - `PreauthCarrierProfile::UDP`：`idle_timeout_ms = 2000`（4 × 450 ms = 1800 ms
     的连续丢失仍留在 idle 窗内）、`max_lifetime_ms = 5000`（不变）、
     `response_packets_per_source = 12`。档案落在 5 个 site：`live()` 的
@@ -2587,11 +2607,12 @@ wire/协议/`RuntimeLimits`/`delivery_ack` 语义，默认路径行为不变）�
     `charge_input` **之后**：字节相同的重放每次仍计 1 输入（被响应时再计 1 响应），
     只省分类/加密工作，不免费、不退费、不绕过预算。同源重放 12 次后第 13 个
     `charge_input` 被拒且票终态（unit：`udp_same_source_replay_is_charged_and_terminalized_after_twelve`）。
-- **为什么是 12**：450 ms 重发 + 4000 ms 两阶段共享的 deadline 总共最多 9 个
-  flight（0, 450, …, 3600 ms）；正常 2 个数据报完成，3 次连续丢失后 6 个——12
-  覆盖丢 2×selection + 2×noise 的确定性回归（3 hello + 3 Noise-first = 6）并留出
-  余量，且不超过「一票在 idle 窗内可收费」的保守上界；不发明其它新上限，唯一新数字来自 D082 授权的 12
-  与 450/4000 ms、2000 ms idle（均为既有 4 包/1000 ms 边界的常数倍，字节可能不变）。
+- **为什么是 12**：450 ms 重发 + 4000 ms 两阶段共享 deadline，逐毫秒模拟
+  的最大 flight 数是 **10**（phase 1 1 个 + phase 2 9 个，或 2 + 8 等）；正常
+  2 个数据报完成，丢 2×selection + 2×noise 的确定性回归是 3 hello + 3
+  Noise-first = 6 个；12 覆盖它并留余量，且仍 ≤ 一票在 idle 窗内可收费的保守
+  上界。不发明其它新上限：D082 的新数字只有 12、450/4000 ms、2000 ms idle
+  （均为既有 4 包/1000 ms 边界的常数倍；字节上限与放大倍率一字不变）。
 
 ### F2：settlement 阶段接上 PTO
 
@@ -2632,9 +2653,19 @@ wire/协议/`RuntimeLimits`/`delivery_ack` 语义，默认路径行为不变）�
 `--test-udp-preauth-idle-ms 1000`）与 `crates/neko-crypto/src/lib.rs` /
 `crates/neko-cli/src/preauth.rs` 的单测（`PreauthLimits::UDP_RETRY` 12/12、
 `PreauthCarrierProfile::UDP` 2000/5000/12、TCP 1000/4 对照、`try_finish` 垃圾
-read → 真 msg2 Ok → transport 互通）。负控：同一批新测试在 `3ed0d94` 上
-delay / drop2 / loss(seed 5) / ackdrop / ahf 全 FAIL（`UDP Noise timeout` 等），
-修复后全 PASS；同源计费边界单测在 `3ed0d94` 上失败。
+read → 真 msg2 Ok → transport 互通）。
+
+负控（feimo，`3ed0d94` + 同一新测试代码）：`/home/tmzn/d082-neg.log`
+（sha256 `07fc47b695e2eef4aef06e7376d140fc7e97de1b69d9d26105f0fdd876b43962`）——
+delay / drop2 / ahf / ackdrop 4 条 FAIL、loss(seed 5) 当时选的三 seed 未覆盖；
+`/home/tmzn/d082-neg2.log`（sha256 `95d6627e99cc07b9fd869019e74d2004babd90836cd23eb21b574edfe5bc81b6`）
+—— 重挑 seed 后 seed 5 FAIL（3 个 hello 后 `UDP Noise timeout`），因此把它钉进
+测试；`/home/tmzn/d082-tests.log`（sha256 `f5888276145b55c8348e6d6535fdfe4ea5454225609d6044f12d3b2849ede281`）
+—— 中间失败记录：`8362029` 之前的 relay 把 20% 丢包施加到整个数据期，
+seed 12 在数据期丢 `DeliveryAck` 后失败（初始循环在 Carrier packet ACK 已退掉
+包后没有逻辑层的重传定时器，不是 F1 握手范围）；之后改为 handshake-only loss
+（两条握手回包都转发过即停），seed 5/11/12 在修复分支上 3/3 稳定 PASS。同源
+计费边界单测在 `3ed0d94` 上失败。
 
 **不涵盖。** P1-1 的 `SessionRuntime` 历史有界化（D078，另一分支）；wire/协议
 字段、`RuntimeLimits`、`delivery_ack` 语义不变；`pad` / ICMP / 其它 carrier 不变；

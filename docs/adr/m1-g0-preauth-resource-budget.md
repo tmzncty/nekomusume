@@ -111,20 +111,25 @@ approval.
 
 The candidate budgets above remain the contract for every carrier and for
 `PreauthLimits::default()` / `ProcessPreauthLimits::default()`. D082 amends
-them for the failover **UDP carrier only**, because the bounded 450 ms Noise
-handshake retransmission legitimately charges several byte-identical flights
-on one ticket:
+them **per carrier**: the **UDP carrier** (all UDP admission sites —
+`server --transport udp`, `failover-server`, `endpoint-rebind-server`, via
+`admit_carrier(CarrierKind::Udp, …)`) uses the profile below, because the
+bounded 450 ms Noise handshake retransmission legitimately charges several
+byte-identical flights on one ticket; the **TCP carrier** (and every
+profile-less admission, and every process-level limit) keeps the candidate
+budgets above unchanged:
 
 - **Per-ticket packet ceilings.** A UDP ticket admits `12` input packets and
   `12` response packets (`PreauthLimits::UDP_RETRY`). The byte ceilings remain
   `8192` input / `2048` response and the 3x input-byte amplification bound
-  still applies. TCP and every other surface keep
+  still applies. TCP (and every non-UDP admission) keeps
   `PreauthLimits::default()` (`4` / `4`).
 - **Per-state deadlines.** A UDP state is admitted with
   `PreauthCarrierProfile::UDP`: `idle_timeout_ms = 2000`,
   `max_lifetime_ms = 5000` (the unchanged process ceiling) and
   `response_packets_per_source = 12`. A profile-less state
-  (`admit_state`) keeps idle `1000` ms and per-source `4`.
+  (`admit_state`) keeps idle `1000` ms and per-source `4`; TCP states are
+  admitted profile-less and therefore keep `1000` ms / `4`.
 - **Validation.** `0 < idle <= profile.max_lifetime <=
   ProcessPreauthLimits::max_lifetime_ms` and
   `1 <= response_packets_per_source <= max_response_packets_per_window`;

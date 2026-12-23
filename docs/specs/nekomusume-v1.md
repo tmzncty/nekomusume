@@ -540,14 +540,17 @@ an exhausted post-auth allowance does not terminate the responder
 (`udp_preauth_input_budget_exhausted`, one dropped datagram). No budget is
 refunded or reset.
 
-*D082 note (per-carrier UDP profile).* A UDP ticket admits `12` input packets
+*D082 note — amends V1-9.2.8 for the UDP carrier.* This note amends/supersedes
+the `4` input / `4` response packet figures of V1-9.2.8 for the UDP carrier
+(all UDP admission sites: `server --transport udp`, `failover-server`,
+`endpoint-rebind-server`; TCP and every non-UDP admission keep
+`PreauthLimits::default()` `4` / `4`). A UDP ticket admits `12` input packets
 and `12` response packets (`PreauthLimits::UDP_RETRY`); the `8192` / `2048`
-byte ceilings and the 3x amplification bound are unchanged. TCP and every
-other surface keep `PreauthLimits::default()` `4` / `4`. The duplicate check
-for a byte-identical hello or cached first-Noise retry stays after
-`charge_input`: every replay is still charged one input (and one response when
-answered), never refunded or reset, and the 13th input of a UDP ticket is
-refused with the ticket terminal.
+byte ceilings, the 3x amplification bound and the "no budget is refunded or
+reset" rule are unchanged. The duplicate check for a byte-identical hello or
+cached first-Noise retry stays after `charge_input`: every replay is still
+charged one input (and one response when answered), and the 13th input of a
+UDP ticket is refused with the ticket terminal.
 
 **V1-9.2.9 [I] Process-level pre-auth admission defaults**
 (`ProcessPreauthLimits::default()`): 8 states per source, 1 024 global, 16 KiB
@@ -559,16 +562,18 @@ packets per source, 256 KiB response bytes per window, 512 response packets
 per window, `admission_window_ms = 1000`, `idle_timeout_ms = 1000`,
 `max_lifetime_ms = 5000`, `response_send_deadline_ms = 100`.
 
-*D082 note (per-carrier state profile).* A state admitted with a carrier
-profile (`admit_state_with_profile`) replaces only that state's
+*D082 note — amends V1-9.2.9 for the UDP carrier.* This note amends/supersedes
+the `idle_timeout_ms = 1000` and `4 response packets per source` figures of
+V1-9.2.9 for states admitted for the UDP carrier. A state admitted with a
+carrier profile (`admit_state_with_profile`) replaces only that state's
 `idle_timeout_ms`, `max_lifetime_ms` and per-source response-packet ceiling,
 validated inside these process ceilings (`idle <= lifetime <= max_lifetime_ms`;
 `1 <= response_packets_per_source <= max_response_packets_per_window`;
 out-of-range is rejected at admission). `PreauthCarrierProfile::UDP` is
 `idle 2000 ms / lifetime 5000 ms / 12 response packets per source`; a state
-admitted without a profile keeps `idle 1000 ms` and `4` per-source response
-packets. Every other value above, including the shared window counters, is
-unchanged.
+admitted without a profile (TCP and every non-UDP admission) keeps
+`idle 1000 ms` and `4` per-source response packets. Every other value above,
+including the shared window counters, is unchanged.
 
 ### 9.3 TCP carrier
 

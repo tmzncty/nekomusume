@@ -474,10 +474,22 @@ impl InitiatorHandshake {
     /// late/retransmitted negotiation selection or any other non-response
     /// frame) fails `snow::HandshakeState::read_message`, and snow 0.10
     /// restores its symmetric-state checkpoint on that error
-    /// (`snow-0.10.0/src/handshakestate.rs`, `read_message`), so the
+    /// (`snow-0.10.0/src/handshakestate.rs:336-351`, `read_message`), so the
     /// handshake state stays usable and the caller may keep waiting for the
     /// real response. On success the state is moved out exactly once, like
     /// `finish`.
+    ///
+    /// Scope: this retryability holds only at the Noise_IK message-2
+    /// position of an initiator handshake. Each retry re-runs `E`/`EE`/`SE`
+    /// from the restored symmetric-state checkpoint, and `mix_key` resets
+    /// the cipher nonce, so the same msg2 can be processed again. A frame
+    /// that `read_message` accepts but that does not finish the handshake
+    /// has already advanced the state (pattern position, `my_turn`, cipher
+    /// state) WITHOUT a restore and returns `Err(SessionRejected)`; the
+    /// caller must not retry the state after that case. In Noise_IK msg2 is
+    /// the single final (and only payload-bearing) handshake message, so a
+    /// successful read means the handshake is finished and that case cannot
+    /// arise here.
     pub fn try_finish(
         &mut self,
         response: &[u8],
@@ -1828,13 +1840,15 @@ impl Default for PreauthLimits {
     }
 }
 impl PreauthLimits {
-    /// D082: per-carrier UDP pre-auth handshake retry profile. The failover
-    /// UDP handshake retransmits byte-identical hello / Noise-first flights;
-    /// every retry is still charged one input and one response, and the
-    /// bounded client cadence issues at most 10 flights (D082), so the
-    /// per-ticket packet ceilings grow to 12 while the byte ceilings
-    /// (8192 in / 2048 out, 3× input bytes) are unchanged. `default()`
-    /// stays the TCP / every-other-surface profile (4 / 4).
+    /// D082: per-carrier UDP pre-auth packet ceilings. The bounded UDP
+    /// carrier handshake (450 ms retransmit, 4000 ms deadline) resends
+    /// byte-identical hello / Noise-first flights; every retry is still
+    /// charged one input and one response, and the bounded client cadence
+    /// issues at most 10 flights (D082), so the per-ticket packet ceilings
+    /// grow to 12 while the byte ceilings (8192 in / 2048 out, 3× input
+    /// bytes) are unchanged. Applied by every UDP admission site
+    /// (`server --transport udp`, `failover-server`, `endpoint-rebind-server`);
+    /// `default()` stays the TCP / every-other-surface profile (4 / 4).
     pub const UDP_RETRY: Self = Self {
         max_input_bytes: 8192,
         max_input_packets: 12,
@@ -1996,12 +2010,17 @@ pub struct PreauthCarrierProfile {
     pub response_packets_per_source: usize,
 }
 impl PreauthCarrierProfile {
-    /// D082: UDP failover-handshake retry profile. The client retransmits
-    /// every 450 ms; four consecutive lost retries (4 × 450 = 1800 ms) must
-    /// stay inside the idle window, hence 2000 ms (> the default 1000 ms,
-    /// which expires after a single lost 450 ms retry). Lifetime stays the
-    /// 5000 ms default ceiling; the per-source response-packet ceiling
-    /// matches the UDP per-ticket response ceiling 12.
+    /// D082: the UDP carrier's pre-auth state profile. It is applied by
+    /// `admit_carrier(CarrierKind::Udp, …)` — i.e. at every UDP admission
+    /// site (`server --transport udp`, `failover-server`,
+    /// `endpoint-rebind-server`); TCP admissions are profile-less and keep
+    /// the process defaults (1000 ms idle, 4 per-source response packets).
+    /// The client retransmits its handshake flight every 450 ms; four
+    /// consecutive lost retries (4 × 450 = 1800 ms) must stay inside the
+    /// idle window, hence 2000 ms (> the default 1000 ms, which expires
+    /// after a single lost 450 ms retry). Lifetime stays the 5000 ms default
+    /// ceiling; the per-source response-packet ceiling matches the UDP
+    /// per-ticket response ceiling 12.
     pub const UDP: Self = Self {
         idle_timeout_ms: 2000,
         max_lifetime_ms: 5000,
