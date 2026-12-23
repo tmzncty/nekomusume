@@ -2365,3 +2365,155 @@ TCP 备 / ICMP 最后手段）；v1 的「存活」= 同一会话跨 UDP↔TCP�
 阻断项；D067「未认证 ICMP 不作 trust 输入」继续有效——ICMP 若做也走同一套认证。
 
 **回滚。** 本决定本身不改代码与端口行为；回滚 = 删除本条与 v1 §2.3 的端口段落。
+
+## 2026-12-23 — D083：v1 发布姿态（research/alpha；maintainer 授权委托 2026-12-23）
+
+**Status: Accepted（授权来源 = maintainer 2026-12-23「V1 我也不知道，你们自己安排吧」
+「我全部给你授权」「下一个目标就是发布」；由协调会话按授权起草并拍板）**
+
+**这是什么。** 给 `docs/reviews/release-v1-gap-list-20261223.md` 的四个「待管理员决策」
+（G4 外部独立安全审计、G8 发布默认限额、G9 发布物、G10 IPv6）以及 G7（HY2 对照）与
+G5（72 h soak 授权）一个明确裁定：**v1 以 research / alpha 姿态发布**——发布的是
+「内部冻结规范（D080）+ 内部 reviewer 自我挑战 + 自有主机实测 + 可复现 archive」，
+**不是**外部审计通过、**不是**生产就绪、**不**宣称性能优越。本决定记录裁定本身；
+实际执行发布（tag / 发布物 / `docs/status.md` flag 的最终修改）由后续 G13 收尾提交
+完成，届时另附证据。
+
+**这不是什么（诚实边界）。**
+
+- 本仓库的所有评审——包括文件名带 `independent` 的——都是**内部自我挑战**，
+  不能替代外部独立安全审计（`docs/reviews/independent-prod-readiness-review-01af251-20261221.md`
+  首页即自述「本文件不构成独立安全评审」）。v1 不做外部审计（见 G4），因此 **v1 的
+  密码学/协议实现只经过内部 review**；这是发布姿态的一部分，不是可以省略的脚注。
+- **不改变** `docs/status.md` 的 N0 向量（`RELEASE_CANDIDATE=false`、
+  `PRODUCTION_READY=false`、`FREEZE=false`、`RELEASED=false`、
+  `IMPLEMENTATION_COMPLETE=true`、`CANONICAL_CORPUS_V1_FROZEN=true`）以及
+  `reachability` / `production` 两行的 `blocked`；
+  `docs/spec/m5-release-readiness-gate.md` 的 `Status: blocked` 不动。
+  本决定只在 `docs/status.md` 的「提议」段加一段 D083 指针（不改表、不改 flag）。
+- 不把 `docs/decisions.md` 的既有条目（D080 的冻结候选、D081 的端口/封装、D082 的
+  reliable-UDP 自然丢包修复与 UDP pre-auth profile）改写；D082 与 D083 同批并存。
+- 对「research/alpha 发布」不赋予任何「安全」「生产」含义：`implemented` 仍是
+  「仓库有证据且被运行」，`candidate` 仍是「有可执行/可文档候选、语义未冻结或未批准」
+  （`docs/status.md` 状态词汇表原文）。
+
+**裁定来源。** 管理员 2026-12-23 口头授权（原话见上）→ 协调会话（Session 69247）
+拍板 → 本条目与 `docs/bench/hy2-20261223.md`、
+`docs/standing-vps-lab-authorization.md` §9 由 reviewer 会话（catgirl）按拍板起草。
+
+---
+
+### G4 — v1 不做外部独立安全审计（deferred 到 post-v1）
+
+- **裁定**：外部独立安全审计**不是** v1 的发布前置条件；v1 **不做**外部审计。本仓库
+  全部评审（`docs/release-security-review-packet.md` 自述「not an audit… not security
+  approval」；独立评审文档首页的自述同上）都是内部自我挑战。
+- **如实写**：任何人把「内部评审通过」当作「安全批准」都是误读；v1 的发布说明与
+  README 不得暗示审计通过。**风险**：v1 的 `neko-crypto`（Noise IK、AEAD 封套、
+  prologue/binding）、`neko-wire`、pre-auth 限额与 Session 语义只经过内部 review 与
+  loopback/自有主机实测；没有第三方对实现做审计。
+- **后续**：外部审计列入 **post-v1**（见 §不承诺），若做，其结论与否决权不被本决定
+  预先限定；届时另行记录。
+
+### G8 — v1 发布默认限额 = 现状候选值；D019 保留策略仍 blocked
+
+- **裁定**：v1 的**发布默认限额 = 当前候选值**，不新增数值决定、不调参：
+  - `PreauthLimits::default()` = 输入 8192 B / **4** 包、响应 2048 B / **4** 包，以及
+    D082 的 UDP per-carrier profile（**以 D082 条目为准**；当前方案为 UDP 输入/响应
+    各 12 包、`idle_timeout_ms=2000`、`max_lifetime_ms=5000`；TCP 走默认 4/4 + idle 1000 ms）；process 级默认值
+    （`ProcessPreauthLimits::default()`：8 states/源、1024 全局、每窗口 8192 包 /
+    8 MiB 等）不变；
+  - socks 入口（research-scope entry）：`MAX_CONNS=16`、`SESSION_TOTAL_BYTES=2 GiB`、
+    `IDLE_CAP=600 s`；
+  - 端口 `1024..=65535`（D081），默认 UDP 40081 / TCP 40080；`count <= 64`（periodic
+    `<= 600`）、exchange duration `<= 30 s`、periodic/workload duration `<= 600 s`、
+    `bytes <= 1200`（frame-wrapped / periodic 记录 `<= 1170`）；
+  - `NEKO_MEASUREMENT=1` 的放宽仍是 **research-only**，不属于 v1 的承诺面（v1 §1.7、
+    §12 [NC]）。
+- **D019 保留策略**：`docs/status.md` 的 RSEC-001 仍是
+  `SOURCE_RETENTION_POLICY_BLOCKED`（预认证源元组的终态保留策略是 maintainer 的
+  安全策略决定）；adversarial-load suitability 仍 open。**本决定不假装它们已解决**：
+  v1 不宣称生产就绪，发布的是 research 版；这些是「v1 发布版本里的事实」而不是
+  「已批准的生产策略」。
+- **重要的措辞约定**：v1 的所有对外文字不得把上述候选值写成「已批准的发布策略」；
+  它们只是 v1 树在当前提交上的默认值。
+- 数值本身（4/4 vs 12/12、idle 1000 vs 2000）属 D082 的变更，不在本决定重述理由。
+
+### G9 — v1 发布物 = 现有可复现 archive + SBOM / aarch64（在途；做不完则如实写）
+
+- **裁定**：v1 的发布物 = 现有可复现 archive（`docs/release-engineering.md`：
+  `x86_64-unknown-linux-gnu`，`SOURCE_DATE_EPOCH` + `*.build.json`，同工具链两次构建
+  同哈希）+ **SBOM** 与 **aarch64** 构建（赛希后续提交；**以发布时实际有的为准**）。
+- **如实写**：若到发布时 aarch64 / SBOM 未完成，发布说明就写「x86_64 可复现已验证；
+  aarch64 未构建；SBOM 未附」——不得声明未验证的东西。签名/密钥保管仍是管理员面
+  （`docs/standing-vps-lab-authorization.md` §5 未变），若发布时未签名就写「未签名」。
+- **已满足的部分**（照 `docs/reviews/release-v1-gap-list-20261223.md` G9 行）：可复现
+  archive、安装/升级/回滚 rehearsal（`91a735c→dc90c5f→91a735c`、`7cebe6b` 生命周期）、
+  `scripts/release/*` 门禁脚本。
+- **未做/未决**：aarch64 跨构建与执行证据、跨环境可复现（不同 rustc/容器）、state
+  schema 迁移策略（无状态迁移）、service-manager 沙箱——发布时如实列为未做。
+
+### G10 — IPv6：v1 范围含 IPv4 + IPv6；真路径证据在补
+
+- v1 scope 决定（D080/V1-1.7）已把 IPv4 + IPv6 都列入 v1 正式面。
+- **已有**：2026-12-23 第一条 IPv6 真路径实测——lh-120（server）↔ nekokb（client），
+  `ping6` 39.6 ms；`failover` 5 轮 rc=0/0（3 轮带 `--reliable-udp`，16×64 / 16×1170），
+  `tcp_resumed` 在 v6 上也走通（`udp_confirmed 2 / replayed 14`、lost/dup/conflict 0）。
+  证据在 feimo `/home/tmzn/review/nat-20261223/ipv6/REPORT.md`。
+- **在途 / 未做**：IPv6 矩阵（艾尔黛拉在补，含更多表面）；**iKuai/worker 侧 IPv6 入站
+  未验**；IPv6 上的 AHF / 丢包 / 自然损耗 failover 未测。IPv6 证据落成
+  `docs/bench/ipv6-20261223.md` 后再补进仓库；在那之前引用 IPv6 证据只引用上面的
+  实测报告与它的边界。
+- 因此 v1 对 IPv6 的声明是「**范围包含、已有一条真路径的 failover 实测**」，不是
+  「IPv6 全表面已验证」。
+
+### G7 — HY2 对照入仓库
+
+- `feimo:/home/tmzn/review/hy2-20261223/REPORT.md` 落成 `docs/bench/hy2-20261223.md`
+  （同一 32 ms 路径、1200 B echo、5 interleaved pairs：hy2 v2.9.3 median 350 ms /
+  neko `f7bd8ed` 470 ms，10/10 成功；result.json SHA-256 `1d51e6cf…`）。
+- 该文档必须与其**解释边界**一起引用：计时是进程 elapsed（含各自进程启动 + 握手），
+  neko 侧含已知 Nagle/delayed-ACK 伪影，两侧非同构比较，n=5 时 p95=最大值；不是性能
+  优劣声明；与 2026-10-01 的历史对照端点/路径不同不可直接比数（方向一致）。
+
+### G5 — 72 h soak 授权
+
+- 授权成文见 `docs/standing-vps-lab-authorization.md` **§9 Amendment 2026-12-23**：
+  单次 72 h soak（rafa→自有 VPS，`periodic-server/client --port 40096 --bytes 384
+  --count 43200 --duration 86400 --interval-ms 2000`，`NEKO_MEASUREMENT=1`，3 段 × 24 h）。
+  **这是一次性专项豁免，不修改 §3 的默认边界**。截至本决定还没有完整 72 h 结果；结果出来后另记证据。
+- **G6（真实 NAT）**：已有 `docs/bench/nat-20261223.md` 的实测（NAT 确认、端口保持、
+  reliable-udp 在 NAT 后 3 轮 rc=0、回环 rebind 模拟；cone/symmetric 判不了）；
+  本文不追加裁定。
+- **G11（自然丢包 / 真黑洞）**：已有 G11 实测与 D082 的修复（在途）；本文不追加裁定；
+  其缺口状态以 gap list 与后续证据为准。
+- **G13（发布收尾）**：见上「本决定不执行发布」。
+
+---
+
+### 不承诺（post-v1，与 v1 §12 [NC] 一致，并新增一条）
+
+1. 外部独立安全审计（G4）——post-v1；v1 不做，也不宣称。
+2. 生产就绪 / 生产部署 / 服务等级——v1 不宣称（`PRODUCTION_READY=false`、
+   `production` 行 `blocked` 不变）。
+3. 性能优越性（对 Hysteria2 或任何实现）——HY2 对照只给有界边界内的数字与边界本身。
+4. 与旧冻结版本互通（不存在旧冻结版本）、NAT 穿透、failover 路径的 endpoint
+   promotion、ICMP carrier 作为 v1 默认、并发多路径、0-RTT、FEC 启用、持久化/重启
+   恢复、流量拟态（D080 §12 原文）。
+5. 对未列出的表面/平台/路径的「已验证」——未测即未测，照实写。
+
+### 证据（docs-only，无 `crates/` 改动）
+
+- 新增：`docs/bench/hy2-20261223.md`；`docs/decisions.md` D083（本条）；
+  `docs/standing-vps-lab-authorization.md` §9（+ §5 的指针注）。
+- 修改：`docs/status.md`（仅「提议」段加 D083 指针一段，不改表、不改 flag）。
+- 引用：`docs/reviews/release-v1-gap-list-20261223.md`（G4/G7/G8/G9/G10/G5）、
+  `docs/specs/nekomusume-v1.md`（§1.7–§1.11、§12）、D080、D081、D082、
+  `docs/bench/evidence-gaps-20261222.md`、`docs/release-engineering.md`。
+- 门禁：`scripts/check-governance-status.sh`、`check-release-boundaries.sh`、
+  `check-decision-index.sh`、`check-markdown-links.sh`、`check-plan-sync.sh`、
+  `check-status-evidence.sh`、`check-status-coverage.sh` 等 docs 门禁（在提交前逐条跑过）。
+
+**回滚。** 删除本条、`docs/bench/hy2-20261223.md`、`standing-vps-lab-authorization.md`
+§9（与 §5 的指针注）、`status.md` 的 D083 指针即可回到 `d1dbcaa` 的文档状态；无代码
+依赖、无行为变化。

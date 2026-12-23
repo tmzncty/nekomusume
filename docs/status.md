@@ -399,3 +399,35 @@ goal, multi-carrier (UDP / TCP / ICMP last resort) is the road; ICMP is a
 post-v1 opt-in Tier-1 last-resort roadmap item (not a v1 default, not a release
 blocker), and v1 adds the no-host-network-reconfiguration commitment
 (`V1-1.10`). No status row changes for these either.
+
+### v1 release posture — D083 pointer (proposal only; no table row or flag change)
+
+**Proposal only. No status-table state, vocabulary, N0 flag, or boundary row is
+changed by this commit.** `docs/decisions.md` **D083** (maintainer authorization
+2026-12-23, delegated to the coordinating session) records the v1 release
+posture as **research/alpha**:
+
+- **G4** — no external independent security audit for v1; every review in this
+  repository is internal self-challenge; external audit is deferred to post-v1
+  and is listed under "not promised";
+- **G8** — v1 defaults are the current candidate values (`PreauthLimits::default()`
+  4/4 + the D082 UDP per-carrier profile; socks 16 conns / 2 GiB / 600 s; ports
+  1024-65535, defaults UDP 40081 / TCP 40080; count <= 64; duration <= 30 s);
+  `NEKO_MEASUREMENT=1` stays research-only; RSEC-001 stays
+  `SOURCE_RETENTION_POLICY_BLOCKED`; the research release makes no
+  production-readiness claim;
+- **G9** — v1 artifact = existing reproducible archive + SBOM / aarch64
+  (follow-up; if unfinished at release time the release note says so literally);
+- **G10** — IPv6 is in the v1 scope; one real IPv6 path is measured
+  (lh-120 <-> nekokb, 2026-12-23) and the wider IPv6 matrix is being collected;
+- **G7** — HY2 comparison recorded at `docs/bench/hy2-20261223.md` with its
+  interpretation boundary (process elapsed includes startup+handshake, neko has
+  the Nagle/delayed-ACK artifact, non-isomorphic, n=5 p95=max, no superiority
+  claim); **G5** — 72 h soak waiver is `docs/standing-vps-lab-authorization.md` §9.
+
+Unchanged: `RELEASE_CANDIDATE=false`, `PRODUCTION_READY=false`, `FREEZE=false`,
+`RELEASED=false`, `IMPLEMENTATION_COMPLETE=true`,
+`CANONICAL_CORPUS_V1_FROZEN=true`; `reachability` and `production` stay
+`blocked`; `docs/spec/m5-release-readiness-gate.md` keeps `Status: blocked`.
+D083 records the posture and does not execute the release (tag / artifact /
+final flag edit is the G13 close-out commit).
