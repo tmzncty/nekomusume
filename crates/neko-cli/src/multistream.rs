@@ -324,9 +324,12 @@ pub fn run(args: &[String]) {
         .unwrap_or("client");
     let (streams, records, bytes, session_window, stream_window) = config(args);
     let port = arg(args, "--port", 40082);
-    if !(40080..=40100).contains(&(port as u16)) {
-        fail("port outside 40080-40100".into());
+    // D081: validate at the usize width before narrowing, so a value
+    // above 65535 cannot wrap into the accepted range.
+    if !(crate::MIN_PORT as usize..=crate::MAX_PORT as usize).contains(&port) {
+        fail(crate::PORT_OUTSIDE.into());
     }
+    let port = port as u16;
     let addr = args
         .windows(2)
         .find(|x| x[0] == "--addr")

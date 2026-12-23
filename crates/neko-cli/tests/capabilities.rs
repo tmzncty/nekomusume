@@ -96,8 +96,8 @@ fn json_capabilities_report_every_documented_field() {
     assert!(s.contains("\"count_max\":64"), "{s}");
     assert!(s.contains("\"duration_seconds_max\":30"), "{s}");
     assert!(s.contains("\"workload_duration_seconds_max\":600"), "{s}");
-    assert!(s.contains("\"port_min\":40080"), "{s}");
-    assert!(s.contains("\"port_max\":40100"), "{s}");
+    assert!(s.contains("\"port_min\":1024"), "{s}");
+    assert!(s.contains("\"port_max\":65535"), "{s}");
     for (name, maturity) in [
         ("client", "research"),
         ("server", "research"),
@@ -191,7 +191,7 @@ fn json_capabilities_is_well_formed_and_is_exactly_the_published_line() {
             "\"defaults\":{{\"bytes\":32,\"count\":1,\"duration_seconds\":10}},",
             "\"limits\":{{\"bytes_max\":1200,\"periodic_bytes_max\":1170,\"count_max\":64,\"duration_seconds_max\":30,",
             "\"workload_duration_seconds_max\":600,\"periodic_total_bytes_max\":1048576,",
-            "\"port_min\":40080,\"port_max\":40100}},",
+            "\"port_min\":1024,\"port_max\":65535}},",
             "\"commands\":[",
             "{{\"name\":\"client\",\"maturity\":\"research\"}},",
             "{{\"name\":\"server\",\"maturity\":\"research\"}},",
@@ -237,7 +237,7 @@ fn human_capabilities_state_the_limits_and_the_secret_free_property() {
         "{s}"
     );
     assert!(
-        s.contains("limits bytes=1-1200 periodic_bytes=1-1170 count=1-64 duration_seconds=1-30 workload_duration_seconds=1-600 ports=40080-40100"),
+        s.contains("limits bytes=1-1200 periodic_bytes=1-1170 count=1-64 duration_seconds=1-30 workload_duration_seconds=1-600 ports=1024-65535"),
         "{s}"
     );
     // The WHOLE grouped command line. Only `research=` and `aliases=` were
@@ -317,15 +317,15 @@ fn transport_port_and_payload_bounds_are_inclusive_at_the_edges() {
         &client_args(&[("--transport", "sctp")]),
         "transport must be tcp or udp",
     );
-    // Port window: 40080 and 40100 are legal, one step outside is not.
+    // Port window (D081): 1024 and 65535 are legal, one step outside is not.
+    assert_rejected(&client_args(&[("--port", "0")]), "port outside 1024-65535");
+    assert_rejected(&client_args(&[("--port", "80")]), "port outside 1024-65535");
     assert_rejected(
-        &client_args(&[("--port", "40079")]),
-        "port outside 40080-40100",
+        &client_args(&[("--port", "1023")]),
+        "port outside 1024-65535",
     );
-    assert_rejected(
-        &client_args(&[("--port", "40101")]),
-        "port outside 40080-40100",
-    );
+    // 65536 overflows the u16 port type: a parse failure, not a range failure.
+    assert_rejected(&client_args(&[("--port", "65536")]), "invalid port");
     // Payload window: 1 and 1200 legal, 0 and 1201 not.
     assert_rejected(&client_args(&[("--bytes", "0")]), "bytes outside 1-1200");
     assert_rejected(&client_args(&[("--bytes", "1201")]), "bytes outside 1-1200");
@@ -344,18 +344,20 @@ fn transport_port_and_payload_bounds_are_inclusive_at_the_edges() {
     // The upper edges are accepted: validation moves on to the transport
     // attempt, which fails only because nothing is listening on port 9. That is
     // what makes the windows inclusive rather than always-rejecting.
-    let edge = client_args(&[
-        ("--port", "40100"),
-        ("--bytes", "1200"),
-        ("--duration", "30"),
-        ("--count", "64"),
-    ]);
-    let out = run(&edge);
-    assert!(
-        out.stderr.contains("connect failed"),
-        "edges must be accepted: {:?}",
-        out.stderr
-    );
+    for port in ["1024", "65535"] {
+        let edge = client_args(&[
+            ("--port", port),
+            ("--bytes", "1200"),
+            ("--duration", "30"),
+            ("--count", "64"),
+        ]);
+        let out = run(&edge);
+        assert!(
+            out.stderr.contains("connect failed"),
+            "edges must be accepted: port={port} {:?}",
+            out.stderr
+        );
+    }
 }
 
 #[test]
@@ -674,13 +676,28 @@ fn failover_client_validates_ports_and_delays_before_connecting() {
         ),
         (
             "udp port below window",
-            &["--udp-port", "40079"][..],
-            "ports outside 40080-40100",
+            &["--udp-port", "1023"][..],
+            "ports outside 1024-65535",
         ),
         (
-            "tcp port above window",
-            &["--tcp-port", "40101"][..],
-            "ports outside 40080-40100",
+            "udp port zero",
+            &["--udp-port", "0"][..],
+            "ports outside 1024-65535",
+        ),
+        (
+            "tcp port below window",
+            &["--tcp-port", "1023"][..],
+            "ports outside 1024-65535",
+        ),
+        (
+            "udp port above u16 parse range",
+            &["--udp-port", "65536"][..],
+            "invalid UDP port",
+        ),
+        (
+            "tcp port above u16 parse range",
+            &["--tcp-port", "65536"][..],
+            "invalid TCP port",
         ),
         (
             "first data delay unparseable",
@@ -700,6 +717,10 @@ fn failover_client_validates_ports_and_delays_before_connecting() {
     // Both window edges are ACCEPTED: the run passes its own bound and stops at the
     // next guard instead, which is what separates `>=`/`<=` from `>`/`<`.
     for ok in [
+        &["--udp-port", "1024"][..],
+        &["--udp-port", "65535"][..],
+        &["--tcp-port", "1024"][..],
+        &["--tcp-port", "65535"][..],
         &["--udp-port", "40080"][..],
         &["--tcp-port", "40100"][..],
         &["--test-first-data-delay-ms", "2000"][..],
@@ -817,14 +838,21 @@ fn multistream_validates_every_argument_before_connecting() {
             "bytes outside 1-1024",
         ),
         (
-            "port 40079",
-            &["--port", "40079"][..],
-            "port outside 40080-40100",
+            "port 1023",
+            &["--port", "1023"][..],
+            "port outside 1024-65535",
+        ),
+        ("port 0", &["--port", "0"][..], "port outside 1024-65535"),
+        (
+            "port 65536",
+            &["--port", "65536"][..],
+            "port outside 1024-65535",
         ),
         (
-            "port 40101",
-            &["--port", "40101"][..],
-            "port outside 40080-40100",
+            // D081: a u16 narrowing before validation would alias this to 40080.
+            "port 105616",
+            &["--port", "105616"][..],
+            "port outside 1024-65535",
         ),
         (
             "address unparseable",
@@ -889,6 +917,8 @@ fn multistream_validates_every_argument_before_connecting() {
         &["--streams", "16"][..],
         &["--records", "64"][..],
         &["--bytes", "1024"][..],
+        &["--port", "1024"][..],
+        &["--port", "65535"][..],
         &["--port", "40080"][..],
         &["--port", "40100"][..],
     ] {

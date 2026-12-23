@@ -81,7 +81,7 @@ edited by D080; the v1 document carries the corrections in its §14.
 | 33 | `m5-release-readiness-gate.md`: "1–1200-byte payloads" | plain echo 1–1200; frame-wrapped commands (`failover`, `endpoint-rebind`) and periodic/bulk records 1–**1170** (`MAX_DATA_FRAME_BYTES = 1200 - 30`) | D1 | V1-10.1 |
 | 34 | `m5-release-readiness-gate.md`: "1–30-second duration" | exchange 1–30 s; workload/periodic 1–600 s (`MAX_WORKLOAD_DURATION`); measurement mode 86 400 s | D1 | V1-10.1 |
 | 35 | `m5-release-readiness-gate.md`: "one server-side exchange" | still one bounded exchange per run for the probe/failover commands | — (consistent) | V1-10.1 |
-| 36 | ports 40080–40100 in `m5` and `status.md` | hard-coded at `main.rs:553-554` (`MAX_PORT`, `!(40080..=MAX_PORT)`), `1965` (failover), `3615` (client), `5509` (probe), plus the capabilities report `123`/`169`/`178`; defaults `--udp-port 40081`, `--tcp-port 40080` | D1 (research restriction, to be opened by D081 follow-up) | V1-2.3, V1-10.1 |
+| 36 | ports 40080–40100 in `m5` and `status.md` | hard-coded at `main.rs:553-554` (`MAX_PORT`, `!(40080..=MAX_PORT)`), `1965` (failover), `3615` (client), `5509` (probe), plus the capabilities report `123`/`169`/`178`; defaults `--udp-port 40081`, `--tcp-port 40080` | D1 (research restriction; opened by the D081 follow-up — 1024..=65535, defaults unchanged) | V1-2.3, V1-10.1 |
 | 37 | count/duration ceilings in `capabilities` text only | `--count` 1–64 (periodic 1–600), measurement 13 980 / 65 530 / 32 MiB / streams 256 | D2 | V1-10.1, V1-10.2 |
 | 38 | `status.md` cli row says "1-1200 bytes, 1-30s duration" | same 1170/600 distinction as #33/#34 | D1 (no edit now — proposal in status.md) | V1-14 |
 
