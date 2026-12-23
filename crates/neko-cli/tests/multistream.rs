@@ -8,9 +8,21 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::Duration,
 };
+
+/// Serializes the network tests in this file. Each one picks its port by
+/// binding `127.0.0.1:0` and dropping the listener, then spawning a child that
+/// binds that port later; with tests running in parallel threads another test's
+/// own port pick (or its transient reservation listener) can land on that port
+/// in between — observed as `connect` ECONNRESET (a dropped reservation resets
+/// its queued connections), `connect: Connection refused` or a peer speaking
+/// to the wrong server (`handshake rejected`). Holding this lock for the test
+/// duration makes the in-process reserve→spawn→bind handoff exclusive, the
+/// same convention as `probe.rs` / `w5_multistream.rs` / `preauth_rejection.rs`.
+static PORT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Owns a spawned server child for the whole test and kills + reaps it on drop.
 /// Each server test spawns the server, then does client-side work (connect,
@@ -154,6 +166,8 @@ fn bounded_wait_with_output(
 #[test]
 #[cfg(unix)]
 fn bounded_wait_with_output_fails_when_server_never_exits() {
+    let _port_guard = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     // H-I4-106 negative regression: a real multistream server with valid
     // identity on an unused port but NO client must make the bounded wait
     // fail within its deadline, not hang in wait_with_output.
@@ -214,7 +228,19 @@ fn connect_with_startup_deadline(addr: &str, deadline: Duration) -> TcpStream {
     loop {
         match TcpStream::connect(addr) {
             Ok(stream) => return stream,
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            // Not bound yet is the expected startup condition. A reset here is
+            // the same startup race seen from the other side (a listener that
+            // accepted the SYN and was closed while the connection sat in its
+            // backlog, e.g. another fixture's transient reservation socket):
+            // it is not a property of the server under test, so retry both
+            // until the deadline instead of failing on whichever error the
+            // bind race produced.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
                 assert!(
                     std::time::Instant::now() < deadline_at,
                     "server did not bind before deadline: {error}"
@@ -247,6 +273,8 @@ fn identity(bin: &str, name: &str) -> (PathBuf, String) {
 
 #[test]
 fn bounded_tcp_multistream_loopback_is_ordered_and_json_evidenced() {
+    let _port_guard = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -395,6 +423,8 @@ fn bounded_tcp_multistream_loopback_is_ordered_and_json_evidenced() {
 /// must report the true AckReleased/Resumed totals and expose the drop count.
 #[test]
 fn maximal_multistream_shape_keeps_event_tallies_past_the_ring_cap() {
+    let _port_guard = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -498,6 +528,8 @@ fn maximal_multistream_shape_keeps_event_tallies_past_the_ring_cap() {
 
 #[test]
 fn unauthorized_client_is_rejected_by_allowlist() {
+    let _port_guard = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let bin = env!("CARGO_BIN_EXE_neko-cli");
     let (server_identity, server_key) = identity(bin, "negative-server");
     let (allowed_identity, allowed_key) = identity(bin, "allowed");
@@ -792,6 +824,8 @@ fn assert_uniform_handshake_rejection(output: &std::process::Output) {
 
 #[test]
 fn executable_rejects_one_byte_different_negotiation_binding_before_session_data() {
+    let _port_guard = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let bin = env!("CARGO_BIN_EXE_neko-cli");
     let (server_identity_path, server_key) = identity(bin, "binding-server");
     let (client_identity_path, client_key) = identity(bin, "binding-client");
@@ -875,6 +909,8 @@ fn executable_rejects_one_byte_different_negotiation_binding_before_session_data
 
 #[test]
 fn executable_rejects_unsupported_only_negotiation_before_noise_or_data() {
+    let _port_guard = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let bin = env!("CARGO_BIN_EXE_neko-cli");
     let (server_identity_path, server_key) = identity(bin, "unsupported-server");
     let (client_identity_path, client_key) = identity(bin, "unsupported-client-key");
