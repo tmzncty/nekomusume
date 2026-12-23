@@ -419,7 +419,9 @@ posture as **research/alpha**:
 - **G9** — v1 artifact = existing reproducible archive + SBOM / aarch64
   (follow-up; if unfinished at release time the release note says so literally);
 - **G10** — IPv6 is in the v1 scope; one real IPv6 path is measured
-  (lh-120 <-> nekokb, 2026-12-23) and the wider IPv6 matrix is being collected;
+  (lh-120 <-> nekokb, 2026-12-23, `docs/bench/ipv6-20261223.md`: matrix on
+  `3ed0d94`, A direction 4/4 PASS, B direction environment-blocked; not
+  NAT66, not loss-injected);
 - **G7** — HY2 comparison recorded at `docs/bench/hy2-20261223.md` with its
   interpretation boundary (process elapsed includes startup+handshake, neko has
   the Nagle/delayed-ACK artifact, non-isomorphic, n=5 p95=max, no superiority

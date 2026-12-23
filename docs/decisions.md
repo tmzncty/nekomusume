@@ -2453,19 +2453,25 @@ G5（72 h soak 授权）一个明确裁定：**v1 以 research / alpha 姿态发
 - **未做/未决**：aarch64 跨构建与执行证据、跨环境可复现（不同 rustc/容器）、state
   schema 迁移策略（无状态迁移）、service-manager 沙箱——发布时如实列为未做。
 
-### G10 — IPv6：v1 范围含 IPv4 + IPv6；真路径证据在补
+### G10 — IPv6：v1 范围含 IPv4 + IPv6；有第一条真路径的矩阵实测
 
 - v1 scope 决定（D080/V1-1.7）已把 IPv4 + IPv6 都列入 v1 正式面。
-- **已有**：2026-12-23 第一条 IPv6 真路径实测——lh-120（server）↔ nekokb（client），
-  `ping6` 39.6 ms；`failover` 5 轮 rc=0/0（3 轮带 `--reliable-udp`，16×64 / 16×1170），
-  `tcp_resumed` 在 v6 上也走通（`udp_confirmed 2 / replayed 14`、lost/dup/conflict 0）。
-  证据在 feimo `/home/tmzn/review/nat-20261223/ipv6/REPORT.md`。
-- **在途 / 未做**：IPv6 矩阵（艾尔黛拉在补，含更多表面）；**iKuai/worker 侧 IPv6 入站
-  未验**；IPv6 上的 AHF / 丢包 / 自然损耗 failover 未测。IPv6 证据落成
-  `docs/bench/ipv6-20261223.md` 后再补进仓库；在那之前引用 IPv6 证据只引用上面的
-  实测报告与它的边界。
-- 因此 v1 对 IPv6 的声明是「**范围包含、已有一条真路径的 failover 实测**」，不是
-  「IPv6 全表面已验证」。
+- **已有（仓库内证据）**：`docs/bench/ipv6-20261223.md`——`main` `3ed0d94`（二进制
+  sha256 `dc8f4d5c…`）上 lh-120 ↔ nekokb 的 IPv6 `failover` 矩阵（ping6 ~39.6 ms，
+  UDP 40093 / TCP 40095 v6-only）：**A 方向（lh-120 server / nekokb client）4/4 PASS**
+  （非 `--reliable-udp` ×2、`--reliable-udp` ×2；rc 0/0、16 records / 18720 B、
+  dup/lost 0，`tcp_resumed` 在 v6 上走通）；证据 = `ss` 只绑 `[v6]` + 两侧
+  `/proc/net/snmp6` 计数差 + 诊断事件。**B 方向（nekokb server）环境不可测**：
+  IPv6/UDP 入 nekokb 被环境丢弃（ICMPv6 通、TCPv6 :22 通、`ip6tables` 全 ACCEPT、
+  nekokb snmp6 零变化、python UDP 探针也超时）——非 neko-cli。
+  另有一条更早的实测（`a52986c` 二进制，5 轮 rc=0/0）在 feimo
+  `/home/tmzn/review/nat-20261223/ipv6/REPORT.md`。
+- **未做 / 未验**：**iKuai/worker 侧 IPv6 入站未验**；IPv6 上的 AHF / 丢包 / 自然损耗
+  failover 未测；**未测 IPv6 NAT（NAT66）/ 前缀变更**；只测了 `failover` 命令
+  （server/client --transport、periodic、multistream、socks 等未测）；每模式 n=2。
+- 因此 v1 对 IPv6 的声明是「**范围包含、有一条真路径的 failover 矩阵实测（一个方向
+  4/4，另一个方向环境不可测）**」，不是「IPv6 全表面已验证」，也不是「IPv6 任意
+  方向都可达」。
 
 ### G7 — HY2 对照入仓库
 
@@ -2506,6 +2512,8 @@ G5（72 h soak 授权）一个明确裁定：**v1 以 research / alpha 姿态发
 
 - 新增：`docs/bench/hy2-20261223.md`；`docs/decisions.md` D083（本条）；
   `docs/standing-vps-lab-authorization.md` §9（+ §5 的指针注）。
+  `docs/bench/ipv6-20261223.md` 是另一分支/PR（`docs/ipv6-20261223`，同批）的
+  新文件；D083 的 G10 段引用它。
 - 修改：`docs/status.md`（仅「提议」段加 D083 指针一段，不改表、不改 flag）。
 - 引用：`docs/reviews/release-v1-gap-list-20261223.md`（G4/G7/G8/G9/G10/G5）、
   `docs/specs/nekomusume-v1.md`（§1.7–§1.11、§12）、D080、D081、D082、
