@@ -339,7 +339,10 @@ fn bound_prologue(application_domain: &[u8], binding: &[u8]) -> Result<Vec<u8>, 
 }
 
 pub struct InitiatorHandshake {
-    state: snow::HandshakeState,
+    /// D082: `Option` so `finish` can hand the handshake state over exactly
+    /// once (as before), while `try_finish` can reject a non-matching
+    /// datagram without consuming the initiator's handshake state.
+    state: Option<snow::HandshakeState>,
     scope: Vec<u8>,
 }
 pub struct ResponderHandshake {
@@ -366,7 +369,7 @@ impl InitiatorHandshake {
             .and_then(snow::Builder::build_initiator)
             .map_err(|_| SessionRejected)?;
         Ok(Self {
-            state,
+            state: Some(state),
             scope: scope.to_vec(),
         })
     }
@@ -387,7 +390,7 @@ impl InitiatorHandshake {
             .and_then(snow::Builder::build_initiator)
             .map_err(|_| SessionRejected)?;
         Ok(Self {
-            state,
+            state: Some(state),
             scope: scope.to_vec(),
         })
     }
@@ -413,7 +416,7 @@ impl InitiatorHandshake {
             .and_then(snow::Builder::build_initiator)
             .map_err(|_| SessionRejected)?;
         Ok(Self {
-            state,
+            state: Some(state),
             scope: payload,
         })
     }
@@ -446,14 +449,14 @@ impl InitiatorHandshake {
             .and_then(snow::Builder::build_initiator)
             .map_err(|_| SessionRejected)?;
         Ok(Self {
-            state,
+            state: Some(state),
             scope: payload,
         })
     }
     pub fn first_message(&mut self) -> Result<Vec<u8>, SessionRejected> {
         let mut out = vec![0; MAX_HANDSHAKE_MESSAGE];
-        let n = self
-            .state
+        let state = self.state.as_mut().ok_or(SessionRejected)?;
+        let n = state
             .write_message(&self.scope, &mut out)
             .map_err(|_| SessionRejected)?;
         out.truncate(n);
@@ -464,15 +467,44 @@ impl InitiatorHandshake {
         response: &[u8],
         context: RecordContext,
     ) -> Result<SecureSession, SessionRejected> {
+        self.try_finish(response, context)
+    }
+    /// D082: finish that does not consume the initiator state on rejection.
+    /// A received datagram that is not this handshake's Noise response (a
+    /// late/retransmitted negotiation selection or any other non-response
+    /// frame) fails `snow::HandshakeState::read_message`, and snow 0.10
+    /// restores its symmetric-state checkpoint on that error
+    /// (`snow-0.10.0/src/handshakestate.rs:336-351`, `read_message`), so the
+    /// handshake state stays usable and the caller may keep waiting for the
+    /// real response. On success the state is moved out exactly once, like
+    /// `finish`.
+    ///
+    /// Scope: this retryability holds only at the Noise_IK message-2
+    /// position of an initiator handshake. Each retry re-runs `E`/`EE`/`SE`
+    /// from the restored symmetric-state checkpoint, and `mix_key` resets
+    /// the cipher nonce, so the same msg2 can be processed again. A frame
+    /// that `read_message` accepts but that does not finish the handshake
+    /// has already advanced the state (pattern position, `my_turn`, cipher
+    /// state) WITHOUT a restore and returns `Err(SessionRejected)`; the
+    /// caller must not retry the state after that case. In Noise_IK msg2 is
+    /// the single final (and only payload-bearing) handshake message, so a
+    /// successful read means the handshake is finished and that case cannot
+    /// arise here.
+    pub fn try_finish(
+        &mut self,
+        response: &[u8],
+        context: RecordContext,
+    ) -> Result<SecureSession, SessionRejected> {
+        let state = self.state.as_mut().ok_or(SessionRejected)?;
         let mut payload = [0; 1];
-        let n = self
-            .state
+        let n = state
             .read_message(response, &mut payload)
             .map_err(|_| SessionRejected)?;
-        if n != 0 || !self.state.is_handshake_finished() {
+        if n != 0 || !state.is_handshake_finished() {
             return Err(SessionRejected);
         }
-        SecureSession::from_handshake(self.state, context)
+        let state = self.state.take().ok_or(SessionRejected)?;
+        SecureSession::from_handshake(state, context)
     }
 }
 
@@ -916,6 +948,41 @@ mod session_tests {
         let (response, rs) = r.receive_first(&first, ctx(0)).unwrap();
         let is = i.finish(&response, ctx(0)).unwrap();
         (is, rs)
+    }
+
+    /// D082: a non-response frame (e.g. a late retransmitted negotiation
+    /// selection) must not poison the initiator: `try_finish` rejects it and
+    /// the same handshake state still finishes on the real Noise response.
+    #[test]
+    fn try_finish_rejects_foreign_frame_and_keeps_state_reusable() {
+        let initiator = LocalIdentity::generate().unwrap();
+        let responder = LocalIdentity::generate().unwrap();
+        let policy = TrustPolicy::new(vec![TrustRecord {
+            version: 1,
+            public_key: initiator.public_key().to_vec(),
+            scope: b"echo".to_vec(),
+            status: TrustStatus::Active,
+        }]);
+        let mut i =
+            InitiatorHandshake::new(&initiator, responder.public_key(), b"echo", b"test-domain")
+                .unwrap();
+        let first = i.first_message().unwrap();
+        let r = ResponderHandshake::new(&responder, policy, b"test-domain").unwrap();
+        let (response, mut rs) = r.receive_first(&first, ctx(0)).unwrap();
+        // A 6-byte negotiation-selection-shaped frame and a corrupted noise
+        // response both fail without consuming the handshake state.
+        assert!(i.try_finish(b"selection-like", ctx(0)).is_err());
+        let mut tampered = response.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x80;
+        assert!(i.try_finish(&tampered, ctx(0)).is_err());
+        let mut is = i.try_finish(&response, ctx(0)).unwrap();
+        assert_eq!(
+            rs.open(&is.seal(b"admitted").unwrap()).unwrap(),
+            b"admitted"
+        );
+        // A second finish on the consumed state fails closed.
+        assert!(i.try_finish(&response, ctx(0)).is_err());
     }
 
     // ==== D069 R2 batch assertions (seal_batch/open_batch) ====
@@ -1772,6 +1839,23 @@ impl Default for PreauthLimits {
         }
     }
 }
+impl PreauthLimits {
+    /// D082: per-carrier UDP pre-auth packet ceilings. The bounded UDP
+    /// carrier handshake (450 ms retransmit, 4000 ms deadline) resends
+    /// byte-identical hello / Noise-first flights; every retry is still
+    /// charged one input and one response, and the bounded client cadence
+    /// issues at most 10 flights (D082), so the per-ticket packet ceilings
+    /// grow to 12 while the byte ceilings (8192 in / 2048 out, 3× input
+    /// bytes) are unchanged. Applied by every UDP admission site
+    /// (`server --transport udp`, `failover-server`, `endpoint-rebind-server`);
+    /// `default()` stays the TCP / every-other-surface profile (4 / 4).
+    pub const UDP_RETRY: Self = Self {
+        max_input_bytes: 8192,
+        max_input_packets: 12,
+        max_response_bytes: 2048,
+        max_response_packets: 12,
+    };
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreauthInputRecord {
     active: bool,
@@ -1912,6 +1996,38 @@ impl PreauthBudget {
     }
 }
 
+/// D082: per-carrier pre-auth state profile. The process-level window/source
+/// ceilings of `ProcessPreauthLimits` stay process-owned and unchanged; a
+/// profile only selects, inside those ceilings, the state's idle/lifetime
+/// deadlines and the per-source response-packet ceiling for its carrier
+/// (all states admitted by one carrier share the profile). `idle_timeout_ms`
+/// bounds both the pending-negotiation ticket and the retained post-auth
+/// (secure) ticket: they are the same state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreauthCarrierProfile {
+    pub idle_timeout_ms: u64,
+    pub max_lifetime_ms: u64,
+    pub response_packets_per_source: usize,
+}
+impl PreauthCarrierProfile {
+    /// D082: the UDP carrier's pre-auth state profile. It is applied by
+    /// `admit_carrier(CarrierKind::Udp, …)` — i.e. at every UDP admission
+    /// site (`server --transport udp`, `failover-server`,
+    /// `endpoint-rebind-server`); TCP admissions are profile-less and keep
+    /// the process defaults (1000 ms idle, 4 per-source response packets).
+    /// The client retransmits its handshake flight every 450 ms; four
+    /// consecutive lost retries (4 × 450 = 1800 ms) must stay inside the
+    /// idle window, hence 2000 ms (> the default 1000 ms, which expires
+    /// after a single lost 450 ms retry). Lifetime stays the 5000 ms default
+    /// ceiling; the per-source response-packet ceiling matches the UDP
+    /// per-ticket response ceiling 12.
+    pub const UDP: Self = Self {
+        idle_timeout_ms: 2000,
+        max_lifetime_ms: 5000,
+        response_packets_per_source: 12,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessPreauthLimits {
     pub max_states_per_source: usize,
@@ -2016,6 +2132,7 @@ struct ProcessPreauthState {
     last_progress_ms: u64,
     pending_response: Option<u64>,
     rejected: bool,
+    profile: PreauthCarrierProfile,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2168,12 +2285,20 @@ impl ProcessPreauthAdmission {
         if state.rejected
             || now_ms < state.created_at_ms
             || now_ms < state.last_progress_ms
-            || now_ms - state.last_progress_ms >= self.limits.idle_timeout_ms
-            || now_ms - state.created_at_ms >= self.limits.max_lifetime_ms
+            || now_ms - state.last_progress_ms >= state.profile.idle_timeout_ms
+            || now_ms - state.created_at_ms >= state.profile.max_lifetime_ms
         {
             return Err(SessionRejected);
         }
         Ok(state)
+    }
+
+    fn default_carrier_profile(&self) -> PreauthCarrierProfile {
+        PreauthCarrierProfile {
+            idle_timeout_ms: self.limits.idle_timeout_ms,
+            max_lifetime_ms: self.limits.max_lifetime_ms,
+            response_packets_per_source: self.limits.max_response_packets_per_source,
+        }
     }
 
     pub fn admit_state(
@@ -2182,7 +2307,34 @@ impl ProcessPreauthAdmission {
         memory_bytes: usize,
         now_ms: u64,
     ) -> Result<PreauthStateId, SessionRejected> {
+        let profile = self.default_carrier_profile();
+        self.admit_state_with_profile(source, memory_bytes, now_ms, profile)
+    }
+
+    /// D082: admit one state under an explicit per-carrier profile. The
+    /// profile is validated against the process-owned ceilings and can only
+    /// select deadlines/packet ceilings *inside* them (`idle ≤ lifetime ≤
+    /// ProcessPreauthLimits::max_lifetime_ms`; `1 ≤ per-source response
+    /// packets ≤ max_response_packets_per_window`). Window counters, byte
+    /// ceilings and every other process limit are unchanged and shared.
+    pub fn admit_state_with_profile(
+        &mut self,
+        source: &[u8],
+        memory_bytes: usize,
+        now_ms: u64,
+        profile: PreauthCarrierProfile,
+    ) -> Result<PreauthStateId, SessionRejected> {
         self.refresh_window(now_ms)?;
+        if profile.idle_timeout_ms == 0
+            || profile.idle_timeout_ms > profile.max_lifetime_ms
+            || profile.max_lifetime_ms == 0
+            || profile.max_lifetime_ms > self.limits.max_lifetime_ms
+            || self.limits.response_send_deadline_ms > profile.max_lifetime_ms
+            || profile.response_packets_per_source == 0
+            || profile.response_packets_per_source > self.limits.max_response_packets_per_window
+        {
+            return Err(SessionRejected);
+        }
         if source.is_empty()
             || source.len() > 256
             || memory_bytes == 0
@@ -2210,6 +2362,7 @@ impl ProcessPreauthAdmission {
                 last_progress_ms: now_ms,
                 pending_response: None,
                 rejected: false,
+                profile,
             },
         );
         self.memory_bytes += memory_bytes;
@@ -2532,13 +2685,14 @@ impl ProcessPreauthAdmission {
             return Err(SessionRejected);
         }
         let source = state.source.clone();
+        let profile = state.profile;
         let idle_deadline_ms = state
             .last_progress_ms
-            .checked_add(self.limits.idle_timeout_ms)
+            .checked_add(profile.idle_timeout_ms)
             .ok_or(SessionRejected)?;
         let lifetime_deadline_ms = state
             .created_at_ms
-            .checked_add(self.limits.max_lifetime_ms)
+            .checked_add(profile.max_lifetime_ms)
             .ok_or(SessionRejected)?;
         let attempt_id = self.next_response_attempt;
         let next_attempt = attempt_id.checked_add(1).ok_or(SessionRejected)?;
@@ -2560,7 +2714,7 @@ impl ProcessPreauthAdmission {
             .checked_add(1)
             .ok_or(SessionRejected)?;
         if source_bytes > self.limits.max_response_bytes_per_source
-            || source_packets > self.limits.max_response_packets_per_source
+            || source_packets > profile.response_packets_per_source
             || response_bytes > self.limits.max_response_bytes_per_window
             || response_packets > self.limits.max_response_packets_per_window
         {
@@ -2677,8 +2831,8 @@ impl ProcessPreauthAdmission {
             .filter_map(|(id, state)| {
                 (now_ms >= state.created_at_ms
                     && now_ms >= state.last_progress_ms
-                    && (now_ms - state.last_progress_ms >= self.limits.idle_timeout_ms
-                        || now_ms - state.created_at_ms >= self.limits.max_lifetime_ms))
+                    && (now_ms - state.last_progress_ms >= state.profile.idle_timeout_ms
+                        || now_ms - state.created_at_ms >= state.profile.max_lifetime_ms))
                     .then_some(*id)
             })
             .collect();
@@ -4209,6 +4363,152 @@ mod boundary_tests {
         assert_eq!(abandon.abandon_input_record(&mut permit), Ok(()));
         assert_eq!(
             abandon.abandon_input_record(&mut permit),
+            Err(SessionRejected)
+        );
+    }
+
+    /// D082: the UDP retry profile allows 12 input + 12 response packets and
+    /// rejects the 13th of either; the default TCP profile stays 4 / 4; the
+    /// byte and amplification invariants are unchanged.
+    #[test]
+    fn udp_retry_profile_packet_ceilings_and_unchanged_defaults() {
+        let default = PreauthLimits::default();
+        assert_eq!(
+            (default.max_input_packets, default.max_response_packets),
+            (4, 4)
+        );
+        assert_eq!(default.max_input_bytes, 8192);
+        assert_eq!(default.max_response_bytes, 2048);
+        let udp = PreauthLimits::UDP_RETRY;
+        assert_eq!((udp.max_input_packets, udp.max_response_packets), (12, 12));
+        assert_eq!((udp.max_input_bytes, udp.max_response_bytes), (8192, 2048));
+
+        let mut budget = PreauthBudget::new(udp).unwrap();
+        for _ in 0..12 {
+            budget.charge_input(6).unwrap();
+            budget.charge_response(6).unwrap();
+        }
+        // 13th input and 13th response are both refused.
+        assert_eq!(budget.charge_input(6), Err(SessionRejected));
+        assert_eq!(budget.charge_response(6), Err(SessionRejected));
+
+        // Per-ticket response packets never exceed charged input packets
+        // (default invariant preserved on the UDP profile).
+        let mut invariant = PreauthBudget::new(udp).unwrap();
+        invariant.charge_input(6).unwrap();
+        assert_eq!(invariant.charge_response(6), Ok(()));
+        assert_eq!(invariant.charge_response(6), Err(SessionRejected));
+
+        // The 3x input-byte amplification bound still applies to UDP.
+        let mut amp = PreauthBudget::new(udp).unwrap();
+        for _ in 0..4 {
+            amp.charge_input(6).unwrap();
+        }
+        for _ in 0..4 {
+            amp.charge_response(18).unwrap();
+        }
+        assert_eq!(amp.charge_response(1), Err(SessionRejected));
+    }
+
+    /// D082: the UDP carrier profile widens the state idle window from 1000
+    /// to 2000 ms (both pending and retained secure tickets are the same
+    /// state) and the per-source response-packet ceiling from 4 to 12, while
+    /// the lifetime stays 5000 ms and process window limits stay unchanged;
+    /// out-of-ceiling profiles are refused.
+    #[test]
+    fn udp_carrier_profile_idle_source_ceiling_and_ceiling_validation() {
+        let limits = ProcessPreauthLimits::default();
+        assert_eq!(limits.idle_timeout_ms, 1000);
+        assert_eq!(limits.max_lifetime_ms, 5000);
+        assert_eq!(limits.max_response_packets_per_source, 4);
+        let mut admission = ProcessPreauthAdmission::new(limits, 0).unwrap();
+        let id = admission
+            .admit_state_with_profile(b"udp-peer", 64, 0, PreauthCarrierProfile::UDP)
+            .unwrap();
+        // The ticket is still alive after the default 1000 ms idle window...
+        admission.charge_input(id, 6, 64, 1_500).unwrap();
+        // ...and expires at the 2000 ms UDP idle boundary.
+        assert_eq!(
+            admission.charge_input(id, 6, 64, 3_500),
+            Err(SessionRejected)
+        );
+        let _ = admission.release(id);
+
+        // Per-source response ceiling is 12 for the UDP profile: N/N+1.
+        let mut admission =
+            ProcessPreauthAdmission::new(ProcessPreauthLimits::default(), 0).unwrap();
+        let id = admission
+            .admit_state_with_profile(b"udp-peer", 64, 0, PreauthCarrierProfile::UDP)
+            .unwrap();
+        for i in 0..12u64 {
+            let now = i * 10;
+            admission.charge_input(id, 6, 64, now).unwrap();
+            let permit = admission.charge_response(id, 6, now).unwrap();
+            admission.complete_response(permit, now).unwrap();
+        }
+        // 13th input is inside the ticket input cap only until 12; the 13th
+        // response is refused by the per-source response-packet ceiling.
+        let now = 200;
+        let permit_input = admission.begin_input_record(id, 6, 64, now);
+        assert!(permit_input.is_ok());
+        assert!(admission.charge_response(id, 6, now).is_err());
+        let _ = admission.release(id);
+
+        // Lifetime remains the process 5000 ms ceiling for the UDP profile.
+        let mut admission =
+            ProcessPreauthAdmission::new(ProcessPreauthLimits::default(), 0).unwrap();
+        let id = admission
+            .admit_state_with_profile(b"udp-peer", 64, 0, PreauthCarrierProfile::UDP)
+            .unwrap();
+        for i in 0..4u64 {
+            // keep the idle window refreshed every 1500 ms
+            admission.charge_input(id, 6, 64, 1_500 * i + 1).unwrap();
+        }
+        assert!(admission.charge_input(id, 6, 64, 4_501).is_ok());
+        assert_eq!(
+            admission.charge_input(id, 6, 64, 5_001),
+            Err(SessionRejected)
+        );
+        let _ = admission.release(id);
+
+        // A profile above any process ceiling fails closed at admission.
+        let mut admission =
+            ProcessPreauthAdmission::new(ProcessPreauthLimits::default(), 0).unwrap();
+        for bad in [
+            PreauthCarrierProfile {
+                idle_timeout_ms: 0,
+                ..PreauthCarrierProfile::UDP
+            },
+            PreauthCarrierProfile {
+                idle_timeout_ms: 3000,
+                max_lifetime_ms: 2000,
+                ..PreauthCarrierProfile::UDP
+            },
+            PreauthCarrierProfile {
+                max_lifetime_ms: 5001,
+                ..PreauthCarrierProfile::UDP
+            },
+            PreauthCarrierProfile {
+                response_packets_per_source: 0,
+                ..PreauthCarrierProfile::UDP
+            },
+            PreauthCarrierProfile {
+                response_packets_per_source: ProcessPreauthLimits::default()
+                    .max_response_packets_per_window
+                    + 1,
+                ..PreauthCarrierProfile::UDP
+            },
+        ] {
+            assert_eq!(
+                admission.admit_state_with_profile(b"udp-peer", 64, 0, bad),
+                Err(SessionRejected)
+            );
+        }
+        // The default (TCP) admission is unchanged: idle 1000 / source 4.
+        let id = admission.admit_state(b"tcp-peer", 64, 0).unwrap();
+        admission.charge_input(id, 6, 64, 999).unwrap();
+        assert_eq!(
+            admission.charge_input(id, 6, 64, 1_999),
             Err(SessionRejected)
         );
     }

@@ -106,3 +106,41 @@ conflicts with D014–D018 or another reviewed document, G0 is **STOP** until an
 explicit amendment or superseding ADR resolves it. This ADR authorizes no
 implementation, merge, dependency selection, network exposure, or security
 approval.
+
+## Amendment (2026-12-23, D082): per-carrier UDP pre-auth profile
+
+The candidate budgets above remain the contract for every carrier and for
+`PreauthLimits::default()` / `ProcessPreauthLimits::default()`. D082 amends
+them **per carrier**: the **UDP carrier** (all UDP admission sites —
+`server --transport udp`, `failover-server`, `endpoint-rebind-server`, via
+`admit_carrier(CarrierKind::Udp, …)`) uses the profile below, because the
+bounded 450 ms Noise handshake retransmission legitimately charges several
+byte-identical flights on one ticket; the **TCP carrier** (and every
+profile-less admission, and every process-level limit) keeps the candidate
+budgets above unchanged:
+
+- **Per-ticket packet ceilings.** A UDP ticket admits `12` input packets and
+  `12` response packets (`PreauthLimits::UDP_RETRY`). The byte ceilings remain
+  `8192` input / `2048` response and the 3x input-byte amplification bound
+  still applies. TCP (and every non-UDP admission) keeps
+  `PreauthLimits::default()` (`4` / `4`).
+- **Per-state deadlines.** A UDP state is admitted with
+  `PreauthCarrierProfile::UDP`: `idle_timeout_ms = 2000`,
+  `max_lifetime_ms = 5000` (the unchanged process ceiling) and
+  `response_packets_per_source = 12`. A profile-less state
+  (`admit_state`) keeps idle `1000` ms and per-source `4`; TCP states are
+  admitted profile-less and therefore keep `1000` ms / `4`.
+- **Validation.** `0 < idle <= profile.max_lifetime <=
+  ProcessPreauthLimits::max_lifetime_ms` and
+  `1 <= response_packets_per_source <= max_response_packets_per_window`;
+  an out-of-range profile fails closed at admission.
+- **Unchanged.** Charge-before-work ordering; per-datagram charging of
+  byte-identical hello / cached first-Noise replays (no free replay, no
+  refund, no reset; the duplicate check only skips classification/crypto
+  work); process-level per-source and per-window caps (shared across
+  carriers); response byte ceilings and response deadlines; fail-closed
+  ticket terminalization; and the G0 non-escalation clause.
+- **Test-only seam.** `--test-udp-preauth-idle-ms` (bounded `1..=5000` ms)
+  lowers the UDP carrier idle window for the pre-progress expiry
+  regressions (pending and retained post-auth tickets are the same state).
+  It cannot raise any ceiling and is ignored when omitted.
