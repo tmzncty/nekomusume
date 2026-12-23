@@ -447,3 +447,21 @@ posture (v1 has no state-schema migration), and the unsigned-artifact status.
 Signing-key custody and the publication workflow remain the administrator's
 decision. No flag, row, or boundary changes: `RELEASE_CANDIDATE=false`,
 `PRODUCTION_READY=false`, `reachability` / `production` stay `blocked`.
+
+### v1 G11 natural-loss pointer (proposal only; no table row or flag change)
+
+**Proposal only.** `docs/bench/g11-natural-loss-20261223.md` records the G11
+evidence (loss / delay / blackout shapes over the rafa -> VPS path, injected by
+the loopback `impair-proxy` / drop relay), and
+`docs/reviews/release-v1-gap-list-20261223.md` §5 carries the status/pointer
+update. At `3ed0d94` the shapes found F1/F2/F3 (fixed by D082, PR #34 ->
+`4db4177`) and F4 (by-design); the `4db4177` retest (binary `56b335d4...`)
+passes F1 5/5, F2 2 positive + a non-AHF negative control (rc=2, as designed),
+and F3 4/4 (including the F4 by-design baseline). Boundaries stated in the
+document: the loss is injected, not natural public loss; n=1 per shape; the F4
+shape degradation remains (the AHF x reliable-udp baseline still fails over to
+TCP at the 3 health windows); `udp_noise_response_ignored` occurred 0/12
+rounds (covered by probe tests); NAT rebinding is out of scope
+(`docs/bench/nat-20261223.md`). No flag, row, or boundary changes:
+`RELEASE_CANDIDATE=false`, `PRODUCTION_READY=false`, `FREEZE=false`,
+`RELEASED=false`, `reachability` / `production` stay `blocked`.
