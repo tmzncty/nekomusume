@@ -232,8 +232,9 @@ sequence: u64be (8) || AEAD-encrypted( RecordContext (26) || plaintext )
 bytes, and a receive shorter than 24 bytes is rejected.
 
 **V1-5.6 [N] Replay window.** `MAX_REPLAY_WINDOW = 64`: every direction
-accepts a sequence at most 64 below the highest accepted sequence, once.
-Duplicates, old sequences, and a window size of 0 or above 64 are rejected.
+accepts a sequence at a distance of at most 63 below the highest accepted
+sequence, once. Duplicates, a sequence 64 or more below the highest accepted
+one, and a window width of 0 or above 64 are rejected.
 
 **V1-5.7 [N] Key phase.** `key_phase` starts at 0 and may advance once to 1
 (`MAX_KEY_PHASE = 1`). The update is symmetric: both peers call
@@ -613,15 +614,16 @@ counters are the evidence vocabulary of the current implementation. They are
 informative: names and JSON shape may change without a v1 revision. Any
 diagnostic MUST be secret-free (no keys, no payload bytes, no peer addresses).
 
-**V1-11.4 [N] Bounded malformed handling.** After at most 3 post-handshake
-malformed application messages on a connection, the endpoint fails closed.
+**V1-11.4 [N] Bounded malformed handling.** When a third post-handshake
+malformed application message is observed on a connection
+(`MAX_POST_HANDSHAKE_MALFORMED = 3`), the endpoint fails closed.
 
 ---
 
 ## 12. v1 non-commitments (explicit)
 
 v1 does not commit to any of the following; none may be inferred from a
-** [N] ** clause or from code presence:
+clause marked [N] or from code presence:
 
 1. ICMP / ICMPv6 carrier, raw-IP protocol 253/254, GRE, ESP, SCTP, DCCP
    (`docs/notes/icmp-carrier-feasibility-20261223.md`, D081).
