@@ -11,6 +11,12 @@ const MIN_INTERVAL_MS: u64 = 100;
 const MAX_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_SETUP_TIMEOUT_MS: u64 = 5_000;
 const MAX_SETUP_TIMEOUT_MS: u64 = 10_000;
+/// Read poll granularity for every post-handshake wait on the fixture's TCP
+/// stream. The handshake steps widen the socket read timeout to the remaining
+/// setup budget via `bound_stream_to_deadline`; `FramedReader::read_until`
+/// only observes its own deadline when each `read` returns within this poll,
+/// so the handshake restores this value before returning.
+pub(super) const READ_POLL_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Config {
@@ -212,6 +218,18 @@ fn bound_setup(stream: &TcpStream, deadline: Instant, _message: &str) -> Result<
     bound_stream_to_deadline(stream, deadline, None).map_err(|_| ())
 }
 
+/// Restores the caller's short read poll after the handshake steps widened the
+/// socket read timeout to the remaining setup budget (`bound_setup` ->
+/// `bound_stream_to_deadline`). Without it a post-auth `read_until` blocks for
+/// seconds past its own ack deadline and reports `Truncated` when a late frame
+/// finally starts to arrive. The write timeout is left at the bounded
+/// handshake remainder (never `None`), so writes stay bounded too.
+fn restore_read_poll(stream: &TcpStream) {
+    stream
+        .set_read_timeout(Some(READ_POLL_TIMEOUT))
+        .expect("read poll timeout");
+}
+
 fn handshake_server(
     stream: &mut TcpStream,
     reader: &mut FramedReader,
@@ -268,6 +286,7 @@ fn handshake_server(
     negotiation
         .admit_data()
         .map_err(|_| "data admission denied")?;
+    restore_read_poll(stream);
     Ok(secure)
 }
 
@@ -316,6 +335,7 @@ pub(super) fn handshake_client(
     negotiation
         .admit_data()
         .unwrap_or_else(|_| fail("data admission denied"));
+    restore_read_poll(stream);
     secure
 }
 
@@ -385,9 +405,7 @@ pub(super) fn server(args: &[String]) {
                 continue;
             }
         };
-        stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        stream.set_read_timeout(Some(READ_POLL_TIMEOUT)).unwrap();
         let mut framed = FramedReader::new(PROCESS_FRAME_MAX + 128);
         let accepted_at = Instant::now();
         let setup_deadline = (accepted_at + cfg.setup_timeout).min(start + cfg.duration);
@@ -538,6 +556,9 @@ pub(super) fn server(args: &[String]) {
                 );
             }
             Ok(FrameRead::Deadline) => break,
+            // The run deadline passed with part of a frame buffered: the run
+            // is over (not a peer disconnect), so end like `Deadline`.
+            Ok(FrameRead::Truncated) if Instant::now() >= deadline => break,
             Ok(FrameRead::CleanEof | FrameRead::Truncated) | Err(_) => {
                 fail("periodic Session disconnected; reconnect/resume unsupported")
             }
@@ -579,9 +600,7 @@ pub(super) fn client(args: &[String]) {
     let mut stream = TcpStream::connect_timeout(&addr, cfg.setup_timeout)
         .unwrap_or_else(|_| fail("connect failed; reconnect/resume unsupported"));
     crate::bulk::apply_f1_nodelay(&stream);
-    stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .unwrap();
+    stream.set_read_timeout(Some(READ_POLL_TIMEOUT)).unwrap();
     let mut framed = FramedReader::new(PROCESS_FRAME_MAX + 128);
     let mut secure = handshake_client(
         &mut stream,
@@ -606,6 +625,10 @@ pub(super) fn client(args: &[String]) {
     let reconnects = 0usize;
     let mut latencies = Vec::new();
     let mut acknowledged = BTreeSet::new();
+    // Records sent whose acknowledgement missed its deadline. Their
+    // authenticated DeliveryAck may still complete later on the same stream
+    // (TCP is in order); it is a late confirmation, not a protocol violation.
+    let mut missed = BTreeSet::new();
     for seq in 1..=cfg.count {
         if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
             break;
@@ -644,8 +667,10 @@ pub(super) fn client(args: &[String]) {
             fail("periodic Session disconnected; reconnect/resume unsupported")
         });
         let mut ok = false;
+        let ack_deadline = sent_at + cfg.ack_timeout;
+        let key = (record.offset, record.data.len());
         loop {
-            match framed.read_until(&mut stream, sent_at + cfg.ack_timeout) {
+            match framed.read_until(&mut stream, ack_deadline) {
                 Ok(FrameRead::Complete(frame)) => {
                     let plain = secure
                         .open_unreliable(&frame)
@@ -653,7 +678,6 @@ pub(super) fn client(args: &[String]) {
                     let decoded = ProcessMessage::decode(&plain)
                         .unwrap_or_else(|_| fail("malformed delivery acknowledgement"));
                     if ack_matches(&plain, &record) {
-                        let key = (record.offset, record.data.len());
                         if !acknowledged.insert(key) {
                             duplicates += 1;
                             continue;
@@ -685,17 +709,38 @@ pub(super) fn client(args: &[String]) {
                     } = decoded
                         && session == SESSION
                         && stream == STREAM
-                        && acknowledged.contains(&(offset, len))
                     {
-                        duplicates += 1;
-                        continue;
+                        if acknowledged.contains(&(offset, len)) {
+                            duplicates += 1;
+                            continue;
+                        }
+                        // Late confirmation of a record already counted
+                        // missing (the frame can complete after its ack
+                        // deadline); the record stays missing, the Session
+                        // stays up.
+                        if missed.contains(&(offset, len)) {
+                            continue;
+                        }
                     }
                     fail("non-matching authenticated delivery acknowledgement");
                 }
                 Ok(FrameRead::Deadline | FrameRead::CleanEof) => {
                     missing += 1;
+                    missed.insert(key);
                     break;
                 }
+                // The ack deadline passed while part of a frame was already
+                // buffered. That is a missed confirmation, not a disconnect:
+                // record it and leave the partial frame in the reader, which
+                // completes in stream order on the next read and is then
+                // recognized as a late acknowledgement above.
+                Ok(FrameRead::Truncated) if Instant::now() >= ack_deadline => {
+                    missing += 1;
+                    missed.insert(key);
+                    break;
+                }
+                // Truncated before the ack deadline is EOF in the middle of a
+                // frame (peer closed), and every socket error is a disconnect.
                 Ok(FrameRead::Truncated) | Err(_) => {
                     fail("periodic Session disconnected; reconnect/resume unsupported")
                 }

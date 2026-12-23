@@ -9290,6 +9290,87 @@ fn periodic_session_accounts_missing_ack_and_fails_closed() {
 }
 
 #[test]
+fn periodic_session_late_ack_is_missing_not_a_disconnect() {
+    // Regression (soak attempt 2, 8 h in): the handshake narrows the socket
+    // read timeout to the remaining setup budget and never restored the
+    // 100 ms ack poll, so an ack arriving after `--ack-timeout-ms` but inside
+    // the ~5 s leftover read blocked the ack wait until the late frame began
+    // to arrive, then surfaced as `Truncated` -> "periodic Session
+    // disconnected; reconnect/resume unsupported" (exit 2, run lost).
+    // Here every ack is 500 ms late against a 400 ms ack timeout (server
+    // count 3): each ack lands inside the next record's window, so the
+    // client must count every record missing, tolerate the late
+    // authenticated acks on the same stream, and close with the
+    // missing-record classification.
+    let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    let sp = tmp("periodic-late-ack-server");
+    let cp = tmp("periodic-late-ack-client");
+    let ck = key(bin, &cp);
+    let sk = key(bin, &sp);
+    let port_lease = periodic_test_port();
+    let port = port_lease.port();
+    port_lease.release();
+    let server = start_periodic_server(bin, port, &sp, &ck, &["--test-ack-delay-ms", "500"]);
+    let out = bounded_client_output(
+        Command::new(bin).args([
+            "periodic-client",
+            "--port",
+            &port.to_string(),
+            "--addr",
+            &format!("127.0.0.1:{port}"),
+            "--identity",
+            cp.to_str().unwrap(),
+            "--server-key",
+            &sk,
+            "--duration",
+            "5",
+            "--count",
+            "3",
+            "--bytes",
+            "16",
+            "--interval-ms",
+            "100",
+            "--ack-timeout-ms",
+            "400",
+        ]),
+        Duration::from_secs(10),
+    );
+    let log = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !err.contains("periodic Session disconnected"),
+        "{log}\n{err}"
+    );
+    assert!(
+        !err.contains("non-matching authenticated delivery acknowledgement"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains("periodic_interval seq=1 sent=true confirmed=false missing=true duplicate=false latency_ms=null"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains("periodic_interval seq=3 sent=true confirmed=false missing=true duplicate=false latency_ms=null"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains(
+            "periodic_summary transport=tcp session=7201 stream=1 attempted=3 confirmed=0 missing=3 duplicates=0 "
+        ),
+        "{log}\n{err}"
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        err.contains("periodic Session completed with missing records"),
+        "{err}"
+    );
+    let _ = finish_server(server);
+    let _ = fs::remove_file(sp);
+    let _ = fs::remove_file(cp);
+}
+
+#[test]
 fn periodic_session_duplicate_ack_is_authenticated_and_idempotent() {
     let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bin = env!("CARGO_BIN_EXE_neko-cli");
