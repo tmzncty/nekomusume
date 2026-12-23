@@ -98,7 +98,7 @@ for mutation in \
   'RELEASE_CANDIDATE=false|RELEASE_CANDIDATE=true' \
   'PRODUCTION_READY=false|PRODUCTION_READY=true' \
   'FREEZE=false|FREEZE=true' \
-  'RELEASED=false|RELEASED=true'; do
+  'RELEASED=true|RELEASED=false'; do
   old=${mutation%%|*}; new=${mutation#*|}
   cp "$ROOT/docs/status.md" "$TMP/docs/status.md"
   sed -i "s/${old}/${new}/" "$TMP/docs/status.md"

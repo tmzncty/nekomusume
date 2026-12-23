@@ -2,6 +2,12 @@
 
 **Status: blocked; research candidates are not a release.**
 
+> Pointer (G13/D084): the v1.0 research/alpha release is declared in
+> `docs/status.md` (only `RELEASED` is flipped to `true`). This gate remains
+> `Status: blocked`: the release does not satisfy, waive, or change any
+> condition, claim, or boundary below; `reachability` and `production` stay
+> `blocked`.
+
 The repository contains bounded local/loopback implementations and isolated
 netem evidence for authenticated UDP echo, TCP fallback, reliable recovery,
 Carrier Manager, key update, PLPMTUD, unreliable datagrams, disabled FEC

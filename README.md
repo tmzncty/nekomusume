@@ -26,7 +26,7 @@ Hysteria2 仍然是重要 benchmark competitor，但“超过 HY2”不是项目
 
 ## 当前状态
 
-**Bounded research implementation complete; release gates remain blocked.** 权威状态表见 [`docs/status.md`](docs/status.md)；`IMPLEMENTATION_COMPLETE=true` 只表示当前有界研究实现与仓库证据存在，不表示 release candidate、安全批准、协议冻结、公开互操作或生产就绪。当前发布门禁见 [`docs/spec/m5-release-readiness-gate.md`](docs/spec/m5-release-readiness-gate.md)：`RELEASE_CANDIDATE=false`、`PRODUCTION_READY=false`、`FREEZE=false`、`RELEASED=false`。
+**Bounded research implementation complete; v1.0 research/alpha release declared (G13/D084); release gates remain blocked.** 权威状态表见 [`docs/status.md`](docs/status.md)；`IMPLEMENTATION_COMPLETE=true` 与 `RELEASED=true`（v1.0 research/alpha，tag `v1.0`）不表示 release candidate、安全批准、协议冻结、公开互操作或生产就绪。发布说明见 [`docs/release/v1.0-release-notes.md`](docs/release/v1.0-release-notes.md)。当前发布门禁见 [`docs/spec/m5-release-readiness-gate.md`](docs/spec/m5-release-readiness-gate.md)：`RELEASE_CANDIDATE=false`、`PRODUCTION_READY=false`、`FREEZE=false`、`RELEASED=true`。
 
 已形成的主要方向：
 

@@ -61,7 +61,7 @@ be collapsed into one readiness bit:
 - `RELEASE_CANDIDATE=false` — RC status is not granted; the release-readiness and independent-review gates remain incomplete.
 - `PRODUCTION_READY=false` — Production readiness is not granted; production remains blocked.
 - `FREEZE=false` — No protocol or release freeze is declared.
-- `RELEASED=false` — No release is declared.
+- `RELEASED=true` — The v1.0 research/alpha release is declared at the commit carrying this file (G13, D084; see “v1.0 release declaration (G13, D084)” below); the release object is the tag `v1.0`, which points at the merge commit of the release-declaration PR on `main`. This is the only N0 flag changed by the release.
 - `CANONICAL_CORPUS_V1_FROZEN=true` — N9 freezes exactly the 42-vector, 10-domain corpus identity in `fixtures/canonical-vectors.v1.json`; this does not freeze Noise, ciphertext, carrier packetization, failover/resume, or the global protocol.
 
 `PRODUCTION_AUTHORIZATION` is **not** an RC prerequisite. It is a separate,
@@ -465,3 +465,36 @@ rounds (covered by probe tests); NAT rebinding is out of scope
 (`docs/bench/nat-20261223.md`). No flag, row, or boundary changes:
 `RELEASE_CANDIDATE=false`, `PRODUCTION_READY=false`, `FREEZE=false`,
 `RELEASED=false`, `reachability` / `production` stay `blocked`.
+
+### v1.0 release declaration (G13, D084)
+
+**Declared at the commit carrying this file** — the merge commit on `main` of the
+v1.0 release-declaration PR (T); the `v1.0` tag points at T and does not move.
+This is the only N0 vector change: `RELEASED` moves from `false` to `true`.
+`IMPLEMENTATION_COMPLETE=true`, `RELEASE_CANDIDATE=false`,
+`PRODUCTION_READY=false`, `FREEZE=false` and `CANONICAL_CORPUS_V1_FROZEN=true`
+are unchanged; `reachability` and `production` stay `blocked`;
+`docs/spec/m5-release-readiness-gate.md` keeps `Status: blocked`. D080's
+status-proposal paragraph remains a proposal (not converted into a flag change
+by the release).
+
+- Release identity: tag `v1.0` (research/alpha) at T; release notes
+  `docs/release/v1.0-release-notes.md` (also the GitHub Release body); decision
+  D084 in `docs/decisions.md`.
+- Artifacts: x86_64 and cross-compiled aarch64 archives rebuilt from the tag
+  tree with `SOURCE_DATE_EPOCH` = T's commit time, unsigned (checksums are not
+  signatures); each archive carries `SHA256SUMS`, and the accompanying
+  `*.build.json` is written next to the archive; aarch64 is executed only under
+  `qemu-aarch64-static` (never on aarch64 hardware); SBOM
+  `docs/release/nekomusume-0.1.0.cdx.json`.
+- Evidence pointers: `docs/release/v1.0-release-notes.md` (evidence trail),
+  `docs/release/g9-evidence.json`, `docs/release-engineering.md` § G9,
+  `docs/bench/g11-natural-loss-20261223.md`, `docs/bench/ipv6-20261223.md`,
+  `docs/bench/hy2-20261223.md`, `docs/bench/nat-20261223.md`,
+  `docs/bench/soak-20261223.md`, `docs/reviews/release-v1-gap-list-20261223.md`.
+- Follow-up evidence (T2): `docs/release/v1.0-build-evidence.json` is committed
+  after the tag in an evidence-only commit with `built_commit` = T, T's
+  committer time as `source_date_epoch`, both targets' archive/binary sha256,
+  smoke and qemu notes, the SBOM sha256, and the unsigned status.
+- Boundaries unchanged: research/alpha; not an RC; no protocol freeze; not
+  production-ready; no external security audit.
