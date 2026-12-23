@@ -131,6 +131,8 @@ maximum_duration: 60s
 
 普通 `ping`/ICMP reachability 读取只用于自有端点、且不需要特殊 raw-carrier 行为时，可以作为诊断元数据；这不构成 ICMP carrier 授权。
 
+> 注：上方「单次运行超过 10 分钟」「单次应用流量超过 256 MiB」两项对 §9 的 2026-12-23 72 h soak **一次性豁免**；§5 的其余各项不豁免。
+
 ## 6. 证据与清理要求
 
 每次公网实验至少应能关联：
@@ -192,3 +194,50 @@ agent 仍应因为真实的技术依赖、环境缺失、外部 review、超出�
 当某一 WAN task blocked 时，应继续执行所有不依赖该 blocker 的 READY work；不得把一个 WAN failure 推导为整个项目停止。
 
 如果所有 remaining tasks 都只缺“再次确认本文件已经允许的普通自有 VPS 实验”，应视为任务状态建模错误，而不是外部 blocker。
+
+## 9. Amendment 2026-12-23 — 72 h soak 专项豁免
+
+**依据**：维护者 2026-12-23 的口头授权——「我全部给你授权」/「挂几天无所谓」；
+由协调会话（Session 69247）把该授权落成本条。本条的效力仅限这一次 72 h soak。
+
+**授权的实验**：
+
+```text
+一次 72 h sustained WAN soak（不是压力测试；周期性小包）
+  client: rafa（LAN 后主机）
+  server: 维护者自有 VPS（与 NAT/G11 实测同一台；端点通过本地配置提供，不写进仓库）
+  port:   40096/tcp（专用；不与其他实验端口冲突）
+  命令:   periodic-server / periodic-client
+          --bytes 384 --count 43200 --duration 86400 --interval-ms 2000
+          NEKO_MEASUREMENT=1   （research-only 放宽：单段 duration 上限 24 h）
+  形状:   3 段 × 24 h（每段 --duration 86400；每段 43200 条 × 384 B ≈ 16.6 MiB，
+          三段合计 ≈ 49.8 MiB 应用字节）
+```
+
+**被豁免的边界（仅此一次）**：
+
+- §3 的 `wall-clock duration <= 10 minutes`；
+- §3 的 `application traffic <= 256 MiB total`（本次 72 h 合计约 49.8 MiB，未到该数，
+  但为免歧义一并列入本豁免）。
+
+**未被豁免、继续适用**：
+
+- §3 的其余项：`temporary unprivileged listeners only`、`bounded capture only`、
+  `cleanup required`；
+- §1（只限维护者自有主机）、§5 的全部仍需新授权事项（修改防火墙/路由/qdisc/隧道、
+  绑定特权端口、重启 VPS 等）、§6（证据与清理）、§7（与 `SECURITY.md` 的关系）、
+  §8（agent 执行解释）；
+- 不得把本豁免当作「连续小实验」的一般许可：**§3 的默认边界不变**，本 72 h soak 结束后
+  任何新的超界实验都要重新取得授权（引用本条无效）。
+
+**证据与清理（按 §6）**：
+
+- 每段记录 `experiment_id`、git commit / 二进制 sha256、实际参数、起止时间、client 与
+  server 结果、结构化事件、cleanup status；
+- 大日志/pcap 不提交 Git，仓库只放小型摘要与哈希；失败或中断的段如实保留（不得为 PASS
+  删负结果）；
+- 结束（或中断）后验证：无 40096 listener 残留、无本实验的 `neko-cli` 进程残留、临时
+  文件已删；不触碰既有服务（例如同一 VPS 上的 hysteria server）。
+
+**撤销**：维护者可随时撤销本豁免；撤销后不得再启动新的段（已开始的段应立即停止并按
+§6 清理）。本条的定位是**本次 soak 专项豁免，不修改 §3 默认边界**。
