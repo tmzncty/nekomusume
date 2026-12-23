@@ -3854,10 +3854,7 @@ fn udp_client_handshake(
             .send_to(&first, target)
             .map_err(|_| "UDP send failed")?;
         let until = (Instant::now() + UDP_HANDSHAKE_RETRY).min(deadline);
-        loop {
-            let Some(n) = udp_handshake_recv_until(socket, &mut buf, target, until)? else {
-                break;
-            };
+        while let Some(n) = udp_handshake_recv_until(socket, &mut buf, target, until)? {
             let frame = &buf[..n];
             if frame == negotiation_response.as_slice() {
                 emit_diagnostic(
