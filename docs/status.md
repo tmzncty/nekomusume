@@ -433,3 +433,17 @@ Unchanged: `RELEASE_CANDIDATE=false`, `PRODUCTION_READY=false`, `FREEZE=false`,
 `blocked`; `docs/spec/m5-release-readiness-gate.md` keeps `Status: blocked`.
 D083 records the posture and does not execute the release (tag / artifact /
 final flag edit is the G13 close-out commit).
+
+### v1 G9 release-engineering pointer (proposal only; no table row or flag change)
+
+**Proposal only.** The internal parts of G9 are recorded in
+`docs/release-engineering.md` § “G9 v1 release-engineering evidence
+(2026-12-23)” and `docs/release/g9-evidence.json`: aarch64-unknown-linux-gnu
+cross-build (cross-compiled on x86_64, package integrity smoke plus
+qemu-aarch64-static execution only — not native aarch64 hardware), the
+deterministic CycloneDX 1.5 SBOM `docs/release/nekomusume-0.1.0.cdx.json`,
+two-build reproducibility metadata at the recorded commit, the no-persistent-state
+posture (v1 has no state-schema migration), and the unsigned-artifact status.
+Signing-key custody and the publication workflow remain the administrator's
+decision. No flag, row, or boundary changes: `RELEASE_CANDIDATE=false`,
+`PRODUCTION_READY=false`, `reachability` / `production` stay `blocked`.

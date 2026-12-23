@@ -41,6 +41,7 @@ bash scripts/check-shell-syntax.sh
 bash scripts/release/check-clean-source-test.sh
 bash scripts/release/reproducibility-test.sh
 bash scripts/release/smoke-package-test.sh
+python3 scripts/release/generate-sbom.py --check docs/release/nekomusume-0.1.0.cdx.json
 python3 scripts/bench/process-resource-sampler-test.py
 python3 scripts/bench/echo-payload-test.py
 bash scripts/bench/compare-hy2-test.sh

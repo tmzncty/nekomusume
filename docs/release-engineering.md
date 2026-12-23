@@ -57,11 +57,107 @@ Exact `a9928c8` was then installed in a dedicated temporary path on the self-own
 
 A separate bounded rehearsal used genuinely different exact-tree packages in the sequence `91a735c -> dc90c5f -> 91a735c`, retained external temporary identity/state for the bounded probe contract, returned the selected release to A, and verified cleanup. See [`package-operator-distinct-version-91a735c-dc90c5f-20260909.md`](package-operator-distinct-version-91a735c-dc90c5f-20260909.md). It does not establish arbitrary state-schema compatibility or production upgrade policy.
 
+## G9 v1 release-engineering evidence (2026-12-23, D083 G9 follow-up)
+
+This section is the internal part of the G9 gap in
+[`docs/reviews/release-v1-gap-list-20261223.md`](reviews/release-v1-gap-list-20261223.md)
+("rollback / reproducible metadata"). Exact hashes, tool versions and
+per-artifact command results are recorded in
+[`docs/release/g9-evidence.json`](release/g9-evidence.json); that file is the
+machine-readable record, this section is its reader summary. Everything here
+is internal self-challenge and developer-local evidence, not independent
+review, not a release approval, and not a production claim.
+
+### aarch64-unknown-linux-gnu: cross-compiled, qemu-user executed only
+
+- **How it is built.** On the x86_64 host: `rustup target add
+  aarch64-unknown-linux-gnu`, Debian/Ubuntu `gcc-aarch64-linux-gnu` (linker)
+  and `qemu-user-static` (execution), then the unchanged
+  `scripts/release/build-package.sh` with
+  `TARGET=aarch64-unknown-linux-gnu` and
+  `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc`. No
+  source or script change is needed for the cross build; `check-clean-source.sh`
+  still gates on an exact clean commit.
+- **What is claimed.** The archive has the exact v1 package layout and the
+  same mode/checksum smoke as x86_64 (`scripts/release/smoke-package.sh` runs
+  its full integrity and permission validation and then stops with
+  `integrity/mode smoke passed; execution skipped for target=aarch64-unknown-linux-gnu
+  host=x86_64-unknown-linux-gnu` because target != host). The extracted binary
+  is an `ELF 64-bit LSB pie executable, ARM aarch64`; under
+  `qemu-aarch64-static -L /usr/aarch64-linux-gnu` it runs
+  `capabilities --json` (`"schema":"nekomusume.capabilities.v1"`,
+  `"target_arch":"aarch64"`, `"secret_free":true`) and the bounded loopback
+  fixture `lab --scenario reliable-udp --rounds 4 --json` (`"ok":true`).
+- **What is NOT claimed.** The aarch64 artifact was **not executed on aarch64
+  hardware**; qemu-user-static is user-mode instruction emulation, not a
+  kernel/architecture conformance test, not a performance measurement, and not
+  a WAN or real-network result. Cross-compiled from the same exact commit and
+  toolchain as the x86_64 package; reproducibility across different
+  compiler/linker versions remains open (see below).
+
+### SBOM
+
+- **Generator.** `scripts/release/generate-sbom.py` reads
+  `cargo metadata --locked --format-version 1` and emits deterministic
+  CycloneDX 1.5 JSON: every package pinned in `Cargo.lock` (workspace members
+  and registry crates) with name, version, purl `pkg:cargo/<name>@<version>`,
+  the crate's verbatim `Cargo.toml` license string under `license.name`, and
+  the resolved `dependsOn` graph. No timestamp, host path, serial number or
+  tool path is emitted, so regeneration on another machine is byte-identical
+  (checked with `--check` on a second host; wired into `scripts/check.sh`).
+- **Committed artifact.** `docs/release/nekomusume-0.1.0.cdx.json`
+  (79 components at the recorded commit, CycloneDX 1.5). Regenerate/verify:
+
+```sh
+python3 scripts/release/generate-sbom.py --output docs/release/nekomusume-0.1.0.cdx.json
+python3 scripts/release/generate-sbom.py --check  docs/release/nekomusume-0.1.0.cdx.json
+```
+
+- **Boundary.** The SBOM describes the locked crate graph; it does not
+  enumerate OS/system libraries linked dynamically against glibc, and it is
+  not a vulnerability scan or a CVE attestation.
+
+### Reproducible metadata
+
+- `scripts/release/reproducibility-test.sh` on the recorded commit:
+  `SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)`, two clean
+  `build-package.sh` runs, equal archive sha256, partial-tar/regression
+  checks passed (`package-reproducibility-ok archive_sha256=<see evidence JSON>`).
+- The same two-build equality was checked for `aarch64-unknown-linux-gnu`
+  (`TARGET=...` twice from the same commit); both `*.build.json` files record
+  `schema: nekomusume.release-build-evidence.v1`, `git_commit`,
+  `source_date_epoch`, `archive_sha256`, `binary_sha256`, and the claim string
+  "bounded research package; not an RC; production remains blocked".
+- Equal hashes are evidence for the same source, toolchain, target and
+  environment only; cross-environment (different rustc/container) reproducibility
+  and pinned compiler/linker provenance remain open.
+
+### state-schema migration
+
+**v1 has no persistent state and therefore no state-schema migration.** The
+only on-disk data the CLI owns is identity key files (created atomically,
+mode 0600, owner-only, never packaged); upgrade and rollback replace an
+immutable version directory plus an atomic `current` symlink switch and
+explicitly do not migrate, transform, or regenerate identity files. There is
+no database, journal, or session state carried across binary versions, so no
+migration or backward-compatibility procedure exists for v1.
+
+### Signing and publication
+
+**v1 artifacts are unsigned.** SHA256SUMS in the archive and the evidence
+`*.build.json` are integrity checksums, not signatures: anyone who can rewrite
+the archive can rewrite them. Signing-key custody, the signing step and the
+publication channel remain the administrator's decision (D083 / G9 pending
+maintainer decision); the operator does not self-sign or represent checksums
+as signatures.
+
 ## Honest remaining K
 
-- native aarch64 cross-build and execution evidence;
+- aarch64: cross-build + package integrity smoke + qemu-user-static execution
+  evidence is recorded above (G9, 2026-12-23); execution on native aarch64
+  hardware, and aarch64 real-network/loss results, remain open;
 - pinned compiler/linker/container provenance and cross-environment reproducibility;
-- signed checksums, signing-key custody, SBOM/provenance, and publication workflow;
+- signed checksums, signing-key custody, and publication workflow (administrator decision);
 - installed-package VPS SIGTERM, listener release, and same-port restart/rebind evidence is recorded for exact `7cebe6b`: the changed-hypothesis run completed the bounded TCP and UDP lifecycle with ordered `READY -> DRAINING -> STOPPED`, same-port authenticated restart exchanges, and verified cleanup; this remains operator evidence, not daemon/service-manager, release, or production approval;
 - service-manager sandboxing, least-privilege runtime profile, upgrade/state compatibility tests;
 - independent security/release review and all blocked M5 WAN/production gates.
