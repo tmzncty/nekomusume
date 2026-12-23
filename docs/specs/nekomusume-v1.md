@@ -70,8 +70,8 @@ supersedes earlier candidate specification texts. Those texts remain in the
 repository as historical evidence and are not edited by D080.
 
 **V1-1.7 [N] v1 scope decision (maintainer, 2026-12-23).** The maintainer
-delegated the v1 scope on 2026-12-23 ("V1 我也不知道，你们自己安排吧" → decided by
-the coordinating session, recorded here and referenced from D080).
+delegated the v1 scope on 2026-12-23; the decision was made by the coordinating
+session, recorded here and referenced from D080.
 
 **In the v1 formal surface** (the areas whose **[N]** grammars and semantics in
 §4–§11 are v1-bound):
@@ -91,21 +91,27 @@ the coordinating session, recorded here and referenced from D080).
 `scheduler-fairness`, `workload`, `key-update` fixtures; PLPMTUD (D067) —
 opt-in may remain, it is not a v1 binding surface (`V1-9.8`); concurrent
 multipath (explicitly disabled, `V1-9.10`); ICMP carrier — post-v1 roadmap as
-a Tier-1 last-resort opt-in carrier (`V1-1.11`,
+a Tier-1 last-resort opt-in carrier (`V1-1.11`, `V1-1.11.1`,
 `docs/notes/icmp-carrier-feasibility-20261223.md`, D081).
 
-**V1-1.8 [N] Single differentiation.** The single differentiating claim of v1
-is Session-level survival across carrier change (UDP ↔ TCP). v1 does **not**
-claim NAT mapping change inside the failover path: NAT/endpoint change is
-implemented and evidenced only by the experimental `endpoint-rebind` command,
-and failover-path endpoint promotion is a post-v1 roadmap item (`V1-9.6.2`).
+**V1-1.8 [I] Single differentiating claim.** The single differentiating claim
+of v1 is Session-level survival across carrier change (UDP ↔ TCP). It is a
+positioning claim, not a conformance requirement.
+
+**V1-1.8.1 [N] Scope boundary for NAT mapping change.** v1 does **not** claim
+NAT mapping change inside the failover path: NAT/endpoint change is implemented
+and evidenced only by the experimental `endpoint-rebind` command, and
+failover-path endpoint promotion is a post-v1 roadmap item (`V1-9.6.2`).
 Evidence from the endpoint-rebind command is not failover NAT-capability
 evidence.
 
-**V1-1.9 [N] Labels.** The `experimental` label (endpoint-rebind, multistream)
-and the `research-scope entry` label (socks) are retained in v1: being in the
-v1 scope does not remove the label, and the label does not remove the grammar
-and semantics from the v1 scope.
+**V1-1.9 [N] Labels.** Maturity labels reported by `capabilities` are retained
+in v1: being in the v1 scope does not remove a label, and a label does not
+remove the grammar and semantics from the v1 scope. `failover`,
+`endpoint-rebind`, `multistream` (and `health-observe`) remain `experimental`;
+`periodic-server` / `periodic-client` remain `research`; `socks-server` /
+`socks-client` remain `research` with the `research-scope entry` label
+(`V1-9.12.1`).
 
 **V1-1.10 [N] No host network reconfiguration.** Nekomusume does not take over
 the host's networking. A run does nothing beyond binding its own socket(s) for
@@ -113,17 +119,22 @@ its own listener/connection: the user connects out and opens one listener by an
 explicit inbound allow/port-forward. v1 does **not** modify the user's
 production network configuration — no route, DNS, DHCP, NAT-rule, firewall or
 qdisc changes, no transparent proxy, no global traffic hijack. This is a v1
-safety commitment and a non-behaviour (maintainer 2026-12-23: "别把我网络关了
-就行"). An experiment that needs anything more is outside the v1 scope.
+safety commitment and a non-behaviour (maintainer, 2026-12-23; the quoted
+words and provenance are in D081). An experiment that needs anything more is
+outside the v1 scope.
 
-**V1-1.11 [N] Survival scope and roadmap.** v1's "survival" is: one Session
-survives a carrier change within UDP ↔ TCP (`V1-9.4`, implemented and measured).
-Two things are explicitly **post-v1 roadmap**, not v1 commitments: (a) an ICMP
-last-resort carrier — Tier-1, opt-in, experimental, default off
-(`docs/notes/icmp-carrier-feasibility-20261223.md`; survival is the design goal
-that makes multi-carrier the road, but ICMP as a v1 default is not recommended);
-(b) endpoint promotion inside the failover path (NAT mapping change is only the
-experimental `endpoint-rebind` command today — `V1-9.6.2`, `V1-1.8`).
+**V1-1.11 [I] Survival scope.** v1's "survival" is: one Session survives a
+carrier change within UDP ↔ TCP (`V1-9.4`, implemented and measured). Survival
+is the design goal that makes multi-carrier the road; an ICMP last-resort
+carrier (Tier-1, opt-in, experimental, default off) is the next step considered
+for that road, but ICMP as a v1 default is not recommended
+(`docs/notes/icmp-carrier-feasibility-20261223.md`).
+
+**V1-1.11.1 [N] Post-v1 roadmap non-commitments.** Two items are explicitly
+**post-v1 roadmap**, not v1 commitments: (a) an ICMP last-resort carrier
+(`docs/notes/icmp-carrier-feasibility-20261223.md`); (b) endpoint promotion
+inside the failover path (NAT mapping change is only the experimental
+`endpoint-rebind` command today — `V1-9.6.2`, `V1-1.8.1`).
 
 ---
 
@@ -217,17 +228,20 @@ bytes). The server selects the highest common version. No common version is a
 rejection.
 
 **V1-4.3 [N] State machine.** Awaiting → Established(selected) or Rejected.
-The first malformed, duplicate-offer, oversized, unsupported-selection, or
-unexpected message makes the negotiator permanently Rejected. After
-establishment, an exact byte-for-byte duplicate of the accepted hello replays
-the exact prior response; every other late message is rejected without
-changing state. `admit_data` cannot succeed before Established.
+A malformed hello or response, a duplicate/unsorted/oversized offer, a
+no-compatible-version selection, or an unsupported-selection response makes
+the negotiator permanently Rejected. A message for the wrong role
+(`UnexpectedMessage`) or any other message outside Awaiting (`LateMessage`)
+returns an error without changing state. After establishment, an exact
+byte-for-byte duplicate of the accepted hello replays the exact prior
+response; every other late message is rejected without changing state.
+`admit_data` cannot succeed before Established.
 
 **V1-4.4 [N] Authenticated binding.** The transcript committed into the
 handshake prologue (`V1-5.2`) is:
 
 ```text
-"nekomusume/version-negotiation/v1\0"      (NEGOTIATION_BINDING_DOMAIN, 37 bytes)
+"nekomusume/version-negotiation/v1\0"      (NEGOTIATION_BINDING_DOMAIN, 34 bytes)
 || u16be(len(hello))  || hello
 || u16be(len(response)) || response
 || selected:u16be
@@ -349,6 +363,11 @@ or a length outside the exact per-kind length is rejected.
 `PROCESS_DATA_HEADER_LEN = 30`, `PROCESS_PMTU_PROBE_HEADER_LEN = 24`,
 `PROCESS_PMTU_PROBE_ACK_LEN = 22`.
 
+Kinds 6 and 7 (`PmtuProbe`, `PmtuProbeAck`) are **[N] message grammar** — the
+bytes and exact lengths above are frozen — while the PLPMTUD **feature** that
+uses them is opt-in research and **[I]** (`V1-9.8.1`). Freezing the grammar
+does not make PLPMTUD a v1 binding capability.
+
 **V1-6.2 [N] Semantics.**
 
 - `Data` carries one Session stream record; an empty `data` is rejected.
@@ -462,7 +481,9 @@ followed by an NK record) is defined grammar but is **not** used by any live
 path (`V1-7.3`, §14).
 
 **V1-9.2.2 [N] Packet-number space.** Full `u64`, monotonic per direction,
-exhaustion at `u64::MAX` fails closed (`PacketNumberExhausted`). Duplicate
+exhaustion at `u64::MAX` fails closed (corpus error code
+`PacketNumberExhausted`; the implementation variant is `Error::Exhausted` in
+`neko-reliable`). Duplicate
 packet numbers, empty ack-eliciting packets, and excess state are rejected
 atomically.
 
@@ -634,6 +655,12 @@ other than the neko Noise handshake, application record tags `0x00` data /
 research-scope label is retained; being in the v1 scope does not claim a proxy
 or tunnel service shape beyond this research-scope entry.
 
+The entry's enablement condition is `NEKO_MEASUREMENT=1`: `socks-server` /
+`socks-client` refuse to start without it (and the allow-list `no entries, no
+start` stays, `socks.rs:316`). That enablement condition is **part of the v1
+contract for the SOCKS5 entry**, not a measurement-only relaxation of
+`V1-10.2`.
+
 ---
 
 ## 10. CLI surface and limits
@@ -659,7 +686,7 @@ detail.
 | periodic `--interval-ms` | 100–5000 | [N] |
 | periodic `--setup-timeout-ms` | 1–10 000 (default 5 000) | [N] |
 | periodic `--ack-timeout-ms` | 1–10 000 (default 1 000) | [N] |
-| post-handshake malformed bound | 3 (`MAX_POST_HANDSHAKE_MALFORMED`) | [N] |
+| post-handshake malformed bound (client reliable-UDP delivery-ack receive owner, `V1-11.4`) | 3 (`MAX_POST_HANDSHAKE_MALFORMED`) | [N] |
 | multistream streams | 1–16 | [N] |
 | SOCKS5 connections | 16 (`MAX_CONNS`) | [I] |
 | `NEKO_MEASUREMENT=1` duration | 86 400 s | [I] |
@@ -670,11 +697,16 @@ detail.
 | address families | IPv4, IPv6 (`V1-2.5`) | [N] |
 | v1-scope commands | failover, periodic, endpoint-rebind, multistream, socks | [N] (`V1-1.7`) |
 | research-only commands | `lab`, `bulk-*`, `scheduler-fairness`, `workload`, `key-update`, `NEKO_MEASUREMENT=1` relaxations | [NC] not in the v1 binding surface |
+| base commands (not v1-scope) | `client`, `server`, `probe` — `research` maturity; not in the v1-scope command list | [NC] classification only |
+| diagnostic / utility (not v1-scope) | `health-observe` (experimental), `keygen`, `capabilities` (utility) — not in the v1-scope command list | [NC] classification only |
 
-**V1-10.2 [N] Measurement mode is research-only.** `NEKO_MEASUREMENT=1`
-relaxes CLI ceilings for limit measurement only and is not part of the v1
-binding surface; with the variable absent or different from `1`, the default
-ceilings above always apply.
+**V1-10.2 [N] Measurement mode is research-only.** `NEKO_MEASUREMENT=1` has
+two distinct roles: (a) ceiling relaxations for limit measurement only — not
+part of the v1 binding surface; (b) the enablement gate of the `bulk-*`
+research commands and of the SOCKS5 entry (`V1-9.12.1`) — for the SOCKS5 entry
+that gate is part of the v1 contract for the entry. With the variable absent or
+different from `1`, the default ceilings above always apply and the SOCKS5
+entry does not start.
 
 **V1-10.3 [I] Capabilities report.** `capabilities --json` emits
 `schema = nekomusume.capabilities.v1` with a secret-free limit report. The
@@ -701,9 +733,13 @@ counters are the evidence vocabulary of the current implementation. They are
 informative: names and JSON shape may change without a v1 revision. Any
 diagnostic MUST be secret-free (no keys, no payload bytes, no peer addresses).
 
-**V1-11.4 [N] Bounded malformed handling.** When a third post-handshake
-malformed application message is observed on a connection
-(`MAX_POST_HANDSHAKE_MALFORMED = 3`), the endpoint fails closed.
+**V1-11.4 [N] Bounded malformed handling (client reliable-UDP receive owner).**
+The bound `MAX_POST_HANDSHAKE_MALFORMED = 3` is scoped to the client's
+reliable-UDP delivery-acknowledgement receive owner (`recv_udp_delivery_ack`):
+once that owner has classified a third post-handshake malformed or unadmitted
+datagram within one bounded operation, the owner stops with an error. The
+server has no such counter: an authenticated datagram whose plaintext is not an
+admitted `ProcessMessage` is ignored and the server continues.
 
 ---
 
@@ -713,7 +749,7 @@ v1 does not commit to any of the following; none may be inferred from a
 clause marked [N] or from code presence:
 
 1. ICMP / ICMPv6 carrier as a v1 capability (post-v1 roadmap — item 13 and
-   `V1-1.11`; `docs/notes/icmp-carrier-feasibility-20261223.md`, D081);
+   `V1-1.11.1`; `docs/notes/icmp-carrier-feasibility-20261223.md`, D081);
    raw-IP protocol 253/254, GRE, ESP, SCTP, DCCP.
 2. Traffic appearance / protocol mimicry, padding to a fixed size, or
    decoy traffic.
@@ -738,7 +774,7 @@ clause marked [N] or from code presence:
     `scheduler-fairness`, `workload`, `key-update`, `NEKO_MEASUREMENT=1`
     relaxations, PLPMTUD opt-in) as part of the v1 binding surface (`V1-1.7`).
 13. An ICMP last-resort carrier in v1, and failover-path endpoint promotion —
-    both post-v1 roadmap (`V1-1.11`, `V1-9.6.2`).
+    both post-v1 roadmap (`V1-1.11.1`, `V1-9.6.2`).
 14. Host network reconfiguration: route/DNS/DHCP/NAT-rule/firewall changes,
     transparent proxying, TUN takeover, or global traffic hijack (`V1-1.10`).
 15. A security audit statement or production-readiness statement.
@@ -753,9 +789,12 @@ conformance corpus v1: 42 vectors, 10 required domains
 `key_update`, `carrier_transition`, `close`, `error`), `schema_revision = 1`,
 `freeze = true`, identity `corpus_sha256 =
 f12030c543e37933d44246fbe3c3040d7dc570e559beb38d263fca21f2651339`
-(content-addressed over the canonical JSON with the hash field omitted). Every
-non-`state_only` row carries real bytes and executes all three oracle checks
-(encode equals bytes, decode bytes equals expected, round trip equals bytes).
+(content-addressed over the canonical JSON with the hash field omitted).
+Every row executes each oracle it marks true: 20 rows run all three checks (encode
+equals bytes, decode bytes equals expected, round trip equals bytes); 15
+expected-failure rows are decode-only (`decode_bytes_equals_expected`); 7
+`state_only` rows execute no oracle. Every non-`state_only` row marks at least
+one oracle true (`scripts/validate-canonical-vectors.py`).
 
 **V1-13.2 [N] Corpus immutability.** The corpus identity is content-addressed;
 adding or changing one row produces a different identity. v1 **references** the
@@ -799,7 +838,8 @@ clause, this document governs v1.
 | `docs/spec/m0-wire-format.md` | record grammar only (outer NK) | **V1-6.1** `ProcessMessage` is the live application grammar; **V1-7.2** the frame list has no live user |
 | `docs/spec/m2-udp-recovery.md` | qualitative limits ("configured range count", "at most 4096 packets") | **V1-9.2.4**, **V1-9.2.5** add the exact constants and hard ceilings |
 | `docs/spec/m5-release-readiness-gate.md` | "1–1200-byte payloads, 1–30-second duration" | **V1-10.1** distinguishes 1200 (echo) from 1170 (frame-wrapped), and 30 s from 600 s workload duration |
-| `docs/spec/m5-release-readiness-gate.md` | "protocol freeze … remain blocked" (status note) | D080 freezes a **v1 specification**, not the release gate; the gate's status is unchanged and release approvals remain blocked |
+| `docs/spec/m5-release-readiness-gate.md` | "protocol freeze … remain blocked" (status note) | D080 freezes a **v1 specification**, not the release gate; the gate's "protocol freeze" claim remains blocked — D080 is an internal candidate specification freeze, not an exception — and the gate's status is unchanged and release approvals remain blocked |
+| `docs/spec/m5-release-readiness-gate.md` | "bounded probe runtime boundary" (1–1200 B / 1–30 s / one exchange); "no command in this repository should silently widen that boundary" | the v1 scope decision (`V1-1.7`, D080) puts periodic (1–600 s) and multistream in the v1 surface, with 1170 B frame-wrapped/periodic payloads and 600 s durations — an **explicit** scope decision, not a silent widening; the gate's `Status: blocked` is unchanged |
 | `docs/specs/nekomusume-session-v0.md` | provisional entry point, not frozen | **V1** replaces it as the normative entry point; v0 remains as history |
-| `docs/spec/m2-plpmtud.md` | no numeric MTU bounds | **V1-9.8.1** gives `PLPMTUD_MAX_MTU = 1500` and 1422/1402 probe plaintext |
+| `docs/spec/m2-plpmtud.md` | no numeric MTU bounds | **V1-9.8.1** — now **[I]**, not frozen: opt-in research — gives `PLPMTUD_MAX_MTU = 1500` and 1422/1402 probe plaintext; the kind 6/7 grammar stays [N] in **V1-6.1** |
 | `docs/spec/m2-fec.md`, `m4-*.md` | candidate/disabled | **V1-9.9**–**V1-9.11**, **V1-12**: v1 non-commitments |

@@ -85,6 +85,14 @@ edited by D080; the v1 document carries the corrections in its §14.
 | 37 | count/duration ceilings in `capabilities` text only | `--count` 1–64 (periodic 1–600), measurement 13 980 / 65 530 / 32 MiB / streams 256 | D2 | V1-10.1, V1-10.2 |
 | 38 | `status.md` cli row says "1-1200 bytes, 1-30s duration" | same 1170/600 distinction as #33/#34 | D1 (no edit now — proposal in status.md) | V1-14 |
 
+### 5.1 Clauses present in v1 with experimental-only or test-only support
+
+| # | earlier text | code at `a52986c` | class | v1 clause |
+|---:|---|---|---|---|
+| 39 | §9.5 resume binding had no spec text | `ResumeWireBinding` (69-byte `ProcessMessage::Resume`, kind 3) is validated at admission in `neko-session`; no dedicated resume CLI command — exercised by unit tests only | D2 | V1-9.5.1 |
+| 40 | §9.6 endpoint rebind: the failover text implies endpoint change is a carrier concern | only the experimental `endpoint-rebind-server` / `endpoint-rebind-client` command implements and evidences it; the failover path does **not** promote a changed endpoint — a datagram from a changed source is dropped (`if datagram_peer != peer { continue; }`, `main.rs:2258-2260`); V1-9.6.2 states this explicitly | D3 (experimental command only; failover path is a recorded gap) | V1-9.6.1, V1-9.6.2 |
+| 41 | §9.7 multistream | `multistream` command (experimental); 1..=16 streams, 256 in measurement mode | D2/D3 (experimental command only) | V1-9.7.1 |
+
 ## 6. Implementation gaps recorded, not fixed (no code change in D080)
 
 | gap | detail | v1 treatment | suggested follow-up |

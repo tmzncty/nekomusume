@@ -116,7 +116,7 @@ A bounded feasibility spike, deliberately smaller than a carrier:
 1. **v1: not a default carrier, not a binding surface.** No v1 clause, no
    conformance requirement, no release blocker. v1's "survival" = the same
    Session surviving a carrier change (UDP ↔ TCP), which is implemented and
-   measured (`V1-1.8`). ICMP and failover-path endpoint promotion are both
+   measured (`V1-9.4`; the claim is `V1-1.8`). ICMP and failover-path endpoint promotion are both
    post-v1 roadmap items (ICMP here; endpoint promotion in `V1-9.6.2`).
 2. **Post-v1 roadmap: ICMP as Tier-1 last-resort carrier** — opt-in,
    experimental, explicit flag, default off — via the bounded spike above and a
