@@ -97,7 +97,7 @@
     {
       "id": "failover_udp_pending",
       "file": "crates/neko-cli/src/main.rs",
-      "begin": "if let Some(pending_state) = pending.as_mut() {",
+      "begin": "let pending_owner = pending.as_ref().map(|state| state.peer);",
       "end": "if let Some((ref mut ss, peer)) = secure",
       "carrier": "udp",
       "pending_owner": true,
@@ -109,7 +109,7 @@
         ".receive_first(datagram, context(1))",
         ".charge_response(&mut pending_state.admission, resp.len())",
         ".send_udp_response(&udp, &resp",
-        "pending.take()",
+        "let mut authenticated = pending_state",
         ".dequeue(&mut authenticated.queue)",
         "handshake_admission = Some(authenticated.admission)",
         "udp_authenticated"
@@ -120,7 +120,7 @@
       "pending_cancel_anchor": "pending.take()",
       "pending_producer_begin": "let mut admission = match preauth.admit_carrier(preauth::CarrierKind::Udp, peer)",
       "pending_producer_end": "} else {\n                        // H-I4-091: emit a classification diagnostic for each\n                        // rejected/malformed pre-auth datagram so a test can\n                        // build a deterministic processing barrier — AFTER the\n                        // admission release so the observed barrier is post-cleanup.\n                        preauth.release(admission);\n                        emit_diagnostic(args, \"server\", \"malformed_or_unadmitted\", 0, \"\");",
-      "pending_consumer_begin": "if let Some(pending_state) = pending.as_mut() {",
+      "pending_consumer_begin": "let pending_owner = pending.as_ref().map(|state| state.peer);",
       "pending_consumer_end": "} else {\n                    let mut admission = match preauth.admit_carrier",
       "pending_expiry_begin": "let expired_states = preauth.expire();",
       "pending_expiry_end": "if secure.is_none() {"
@@ -135,7 +135,7 @@
       "ordered": [
         "preauth.charge_input(&mut admission, n, 64)",
         ".server_accept_hello(datagram)",
-        "preauth.charge_response(&mut admission, selection.len())",
+        ".charge_response(&mut admission, selection.len())",
         ".send_udp_response(&udp, &selection",
         "preauth.enqueue(&mut admission)",
         "pending = Some(PendingUdpNegotiation"
@@ -147,7 +147,7 @@
       "pending_cancel_anchor": "pending.take()",
       "pending_producer_begin": "let mut admission = match preauth.admit_carrier(preauth::CarrierKind::Udp, peer)",
       "pending_producer_end": "} else {\n                        // H-I4-091: emit a classification diagnostic for each\n                        // rejected/malformed pre-auth datagram so a test can\n                        // build a deterministic processing barrier — AFTER the\n                        // admission release so the observed barrier is post-cleanup.\n                        preauth.release(admission);\n                        emit_diagnostic(args, \"server\", \"malformed_or_unadmitted\", 0, \"\");",
-      "pending_consumer_begin": "if let Some(pending_state) = pending.as_mut() {",
+      "pending_consumer_begin": "let pending_owner = pending.as_ref().map(|state| state.peer);",
       "pending_consumer_end": "} else {\n                    let mut admission = match preauth.admit_carrier",
       "pending_expiry_begin": "let expired_states = preauth.expire();",
       "pending_expiry_end": "if secure.is_none() {"
@@ -162,10 +162,10 @@
       "ordered": [
         "if let Some(admission) = handshake_admission.as_mut()",
         ".charge_input(admission, n, 4096)",
-        "if let Some((first, response)) = handshake_cache.as_ref()",
+        "let cached_retry = handshake_cache",
         "buf[..n] == first[..]",
         ".charge_response(admission, response.len())",
-        ".send_udp_response(&udp, response",
+        ".send_udp_response(&udp, &response",
         "ss.open_unreliable(&buf[..n])",
         "ProcessMessage::Data",
         "handshake_admission.take()",
@@ -182,11 +182,11 @@
       "pending_owner": false,
       "ordered": [
         ".admit_carrier(preauth::CarrierKind::Tcp, peer)",
-        "let hello = preauth::read_staged_frame(",
+        "let hello = match preauth::read_staged_frame(",
         ".server_accept_hello(&hello)",
         ".charge_response(&mut admission, selection.len() + 4)",
         ".send_tcp_response(&mut stream, &selection",
-        "let first = preauth::read_staged_frame(",
+        "let first = match preauth::read_staged_frame(",
         ".receive_first_with_resume(&first, context(2))",
         ".charge_response(&mut admission, resp.len() + 4)",
         ".send_tcp_response(&mut stream, &resp",

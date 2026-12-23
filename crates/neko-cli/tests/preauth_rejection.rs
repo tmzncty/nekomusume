@@ -1197,3 +1197,85 @@ fn server_tcp_silent_stranger_does_not_block_legit_client() {
     let _ = fs::remove_file(&server_identity);
     let _ = fs::remove_file(&client_identity);
 }
+
+#[test]
+fn multistream_server_silent_stranger_does_not_block_legit_client() {
+    // multistream has no ready marker: a bounded connect retry doubles as the
+    // readiness proof, like multistream_server_survives_preauth_rejections.
+    let hold = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = hold.local_addr().unwrap().port();
+    drop(hold);
+    let server_identity = tmp("multistream-hold-server-id");
+    let client_identity = tmp("multistream-hold-client-id");
+    let client_key = keygen(&client_identity);
+    let server_key = keygen(&server_identity);
+    let mut server = spawn_line_server(&[
+        "multistream".to_string(),
+        "--mode".into(),
+        "server".into(),
+        "--addr".into(),
+        format!("127.0.0.1:{port}"),
+        "--streams".into(),
+        "1".into(),
+        "--records".into(),
+        "1".into(),
+        "--bytes".into(),
+        "16".into(),
+        "--session-window".into(),
+        "17".into(),
+        "--stream-window".into(),
+        "17".into(),
+        "--identity".into(),
+        server_identity.to_string_lossy().into_owned(),
+        "--client-key".into(),
+        client_key,
+    ]);
+    let addr = format!("127.0.0.1:{port}");
+    let mut ready = false;
+    for _ in 0..100 {
+        if TcpStream::connect(&addr).is_ok() {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready, "multistream server did not accept within bound");
+
+    // Silent stranger: TCP connect, not a byte, held open. The accepted
+    // socket now polls at 100 ms so the 5 s handshake deadline in
+    // server_handshake actually fires; before the fix read() blocked forever
+    // and pinned the single-threaded accept loop.
+    let silent = TcpStream::connect(&addr).unwrap();
+    thread::sleep(Duration::from_millis(6000));
+    assert!(
+        server.alive(),
+        "multistream server died on a silent TCP stranger"
+    );
+
+    legit_client_succeeds(&[
+        "multistream".to_string(),
+        "--mode".into(),
+        "client".into(),
+        "--addr".into(),
+        addr,
+        "--streams".into(),
+        "1".into(),
+        "--records".into(),
+        "1".into(),
+        "--bytes".into(),
+        "16".into(),
+        "--session-window".into(),
+        "17".into(),
+        "--stream-window".into(),
+        "17".into(),
+        "--identity".into(),
+        client_identity.to_string_lossy().into_owned(),
+        "--server-key".into(),
+        server_key,
+    ]);
+    drop(silent);
+    let status = server.exit_bounded(Duration::from_secs(10));
+    assert!(status.success(), "multistream server did not exit cleanly");
+    let _ = fs::remove_file(&server_identity);
+    let _ = fs::remove_file(&client_identity);
+}

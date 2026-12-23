@@ -54,7 +54,7 @@ const USAGE: &str = "Usage: neko <server|client|probe|health-observe|failover|mu
   probe --matrix --target LOOPBACK:PORT --transport tcp|udp --ip-version ipv4|ipv6 [--timeout-ms 1-5000] [--bytes 1-1200] [--json]: local-loopback only
   client|server --transport udp [--plpmtud]: opt-in PLPMTUD probe exchange (D067; both ends must pass the flag; fail-closed; experimental)
   lab --scenario reliable-udp [--rounds 4-64] [--drop-every 0|2-16] [--drop-ack-every 0-16] [--settle-ms 1-20000] [--json]: bounded loopback reliable-UDP fixture (controlled suppression is not natural loss; manager decision only, no TCP socket; not production)
-  --count N: bounded authenticated exchanges (1-64; periodic 1-600)\n  periodic-*: one TCP Session, duration 1-600s, interval 100-5000ms, <=1MiB app data; reconnect unsupported\n  failover --role server|client: canonical bounded failover command\n  failover --reliable-udp: experimental reliable-UDP transport (the initial two reliable records retransmit on PTO); server --duration must outlive the client - non-AHF (without --migration-back): > client duration + replay ~80 ms per remaining record + handshake; with --automatic-health-failover: >= 2x client + ~3-4 s - so default equal durations expire the server first\n  failover-server|failover-client: legacy aliases for failover\n  NEKO_MEASUREMENT=1 (research-only): relaxes duration/count/periodic-byte/multistream ceilings for limit measurement (see capabilities); default limits always apply otherwise
+  --count N: bounded authenticated exchanges (1-64; periodic 1-600)\n  pre-auth TCP phase timeout: 1 s per negotiation/handshake frame (failover/server listeners); an unauthenticated silent peer is rejected instead of holding the listener, and a >1 s one-way WAN path may be rejected early\n  periodic-*: one TCP Session, duration 1-600s, interval 100-5000ms, <=1MiB app data; reconnect unsupported\n  failover --role server|client: canonical bounded failover command\n  failover --reliable-udp: experimental reliable-UDP transport (the initial two reliable records retransmit on PTO); server --duration must outlive the client - non-AHF (without --migration-back): > client duration + replay ~80 ms per remaining record + handshake; with --automatic-health-failover: >= 2x client + ~3-4 s - so default equal durations expire the server first\n  failover-server|failover-client: legacy aliases for failover\n  NEKO_MEASUREMENT=1 (research-only): relaxes duration/count/periodic-byte/multistream ceilings for limit measurement (see capabilities); default limits always apply otherwise
   capabilities [--json]: secret-free build, command, default, and limit report\n\nBounded authenticated research probe only; research-scope SOCKS5 entry (socks-server/socks-client, measurement-gated) per D071.\n";
 /// D081: the v1 accepted port range is any unprivileged port —
 /// `1024..=65535`. Privileged ports (<1024) need an explicit per-run
@@ -1008,15 +1008,10 @@ fn server(args: &[String]) {
                             }
                         };
                     if datagram_peer != peer {
-                        // The stranger is charged and released under its own
-                        // pre-auth admission (bounded); the admitted peer's
-                        // handshake wait continues within the same deadline.
-                        if let Ok(mut other) =
-                            preauth.admit_carrier(preauth::CarrierKind::Udp, datagram_peer)
-                        {
-                            let _ = preauth.charge_input(&mut other, n, 64);
-                            preauth.release(other);
-                        }
+                        // Ignore a stranger's datagram without allocating a
+                        // preauth ticket (same shape as failover's
+                        // `datagram_peer != peer { continue; }`); the admitted
+                        // peer's handshake wait continues within the deadline.
                         emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
                         continue;
                     }
@@ -1065,20 +1060,27 @@ fn server(args: &[String]) {
                 preauth.release(admission);
                 let application_deadline = Instant::now() + d;
                 for _ in 0..count {
-                    let (n, data_peer) =
-                        match recv_udp_until(&u, &mut b, application_deadline, &shutdown)
-                            .unwrap_or_else(|_| fail("data receive failed"))
-                        {
-                            UdpWait::Datagram(n, data_peer) => (n, data_peer),
-                            UdpWait::Shutdown => {
-                                emit_signal_shutdown(&lifecycle);
-                                return;
-                            }
-                            UdpWait::Deadline => fail("data timeout"),
-                        };
-                    if data_peer != peer {
-                        fail("data peer changed");
-                    }
+                    let n = loop {
+                        let (n, data_peer) =
+                            match recv_udp_until(&u, &mut b, application_deadline, &shutdown)
+                                .unwrap_or_else(|_| fail("data receive failed"))
+                            {
+                                UdpWait::Datagram(n, data_peer) => (n, data_peer),
+                                UdpWait::Shutdown => {
+                                    emit_signal_shutdown(&lifecycle);
+                                    return;
+                                }
+                                UdpWait::Deadline => fail("data timeout"),
+                            };
+                        if data_peer != peer {
+                            // nit: a stranger's datagram during the authenticated
+                            // data phase is classified and ignored (no ticket
+                            // allocated), not a reason to exit the process.
+                            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                            continue;
+                        }
+                        break n;
+                    };
                     // D067: with the flag on, a record above the D031 bound
                     // can only be a probe; anything else is rejected inside
                     // open_datagram before authentication. The reply to a
@@ -1128,7 +1130,14 @@ fn server(args: &[String]) {
                         {
                             UdpWait::Datagram(n, data_peer) => {
                                 if data_peer != peer {
-                                    fail("data peer changed");
+                                    emit_diagnostic(
+                                        args,
+                                        "server",
+                                        "malformed_or_unadmitted",
+                                        0,
+                                        "",
+                                    );
+                                    continue;
                                 }
                                 let plpmtud_family = plpmtud.then(|| match peer.ip() {
                                     IpAddr::V4(_) => neko_crypto::ProbeFamily::V4,
@@ -5781,9 +5790,13 @@ fn endpoint_rebind_server(args: &[String]) {
     // the run.
     let negotiation_deadline = Instant::now() + Duration::from_secs(secs);
     let (endpoint_a, mut secure) = loop {
-        if Instant::now() >= negotiation_deadline {
+        let remaining = negotiation_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             fail("endpoint A negotiation timeout")
         }
+        // nit: bound each pre-auth wait by the remaining negotiation wall clock
+        // (not the full `--duration` socket timeout set at startup).
+        let _ = socket.set_read_timeout(Some(remaining));
         let (n, endpoint_a) = socket
             .recv_from(&mut buf)
             .unwrap_or_else(|_| fail("endpoint A negotiation timeout"));
@@ -5830,11 +5843,13 @@ fn endpoint_rebind_server(args: &[String]) {
         // is charged and released under its own admission and never replaces
         // or ends the admitted endpoint's wait (same negotiation deadline).
         let n = loop {
-            if Instant::now() >= negotiation_deadline {
+            let remaining = negotiation_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 preauth.release(admission);
                 emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
                 fail("endpoint A handshake timeout")
             }
+            let _ = socket.set_read_timeout(Some(remaining));
             let (n, source) = match socket.recv_from(&mut buf) {
                 Ok(received) => received,
                 Err(_) => {
@@ -5844,10 +5859,8 @@ fn endpoint_rebind_server(args: &[String]) {
                 }
             };
             if source != endpoint_a {
-                if let Ok(mut other) = preauth.admit_carrier(preauth::CarrierKind::Udp, source) {
-                    let _ = preauth.charge_input(&mut other, n, 64);
-                    preauth.release(other);
-                }
+                // Ignore a stranger's datagram without allocating a preauth
+                // ticket; the admitted endpoint's handshake wait continues.
                 emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
                 continue;
             }
@@ -5893,6 +5906,8 @@ fn endpoint_rebind_server(args: &[String]) {
         preauth.release(admission);
         break (endpoint_a, secure);
     };
+    // Post-authentication phases keep the startup `--duration` read timeout.
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(secs)));
 
     let mut runtime = SessionRuntime::new(SessionId(7001), runtime_limits(bytes, 2), 0).unwrap();
     runtime.open_stream(StreamId(1), 0).unwrap();
