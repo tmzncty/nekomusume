@@ -364,7 +364,12 @@ pub fn run(args: &[String]) {
         while authenticated.is_none() {
             let (mut socket, peer) = match listener.accept() {
                 Ok(accepted) => accepted,
-                Err(e) => fail(format!("accept: {e}")),
+                // P1 nit: a transient accept error (ECONNABORTED, EMFILE, ...)
+                // closes no session; back off instead of exiting the listener.
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
             };
             crate::bulk::apply_f1_nodelay(&socket);
             let mut preauth = crate::preauth::ListenerAdmission::new();

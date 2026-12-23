@@ -99,6 +99,13 @@ const MAX_NEGOTIATION_FRAME: usize = 4 + neko_wire::MAX_NEGOTIATION_VERSIONS * 2
 const READINESS_PROBES: u64 = 3;
 const READINESS_FRAME_MAX: usize = 128;
 const READINESS_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// P1: a pre-authentication TCP phase (negotiation frame, Noise handshake
+/// frame) is bounded by this short window instead of the whole experiment
+/// deadline: the accept/poll loops are single-threaded, so one silent
+/// stranger holding a half-open socket must not stall UDP service or every
+/// other client until `--duration` expires. Post-authentication phases keep
+/// the existing session deadline.
+const PREAUTH_TCP_PHASE_TIMEOUT: Duration = Duration::from_secs(1);
 const READINESS_SEQUENCE_TIMEOUT: Duration = Duration::from_secs(3);
 fn json_mode(args: &[String]) -> bool {
     args.iter().any(|a| a == "--json")
@@ -649,6 +656,12 @@ fn recv_udp_until(
         }
     }
 }
+/// P1: the pre-authentication phase deadline for one TCP step: at most
+/// `PREAUTH_TCP_PHASE_TIMEOUT`, never past the experiment deadline.
+fn preauth_phase_deadline(experiment_deadline: Instant) -> Instant {
+    (Instant::now() + PREAUTH_TCP_PHASE_TIMEOUT).min(experiment_deadline)
+}
+
 fn bound_stream_to_deadline(
     stream: &TcpStream,
     deadline: Instant,
@@ -755,7 +768,18 @@ fn server(args: &[String]) {
                         VersionNegotiator::new(NegotiationRole::Server, SUPPORTED_VERSIONS)
                             .unwrap_or_else(|_| fail("negotiation setup failed"));
                     let mut reader = framed::FramedReader::new(MAX_NEGOTIATION_FRAME);
-                    let deadline = start + d;
+                    // P1: bound each pre-authentication frame to a short phase
+                    // window instead of the whole session deadline, and set the
+                    // socket timeouts so the frame reader's deadline is observable
+                    // (an accepted stream has no read timeout otherwise). One
+                    // silent stranger must not pin the single-threaded accept
+                    // loop until --duration expires.
+                    let deadline = preauth_phase_deadline(start + d);
+                    if bound_stream_to_deadline(&s, deadline, None).is_err() {
+                        preauth.release(admission);
+                        emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                        continue;
+                    }
                     let hello = match preauth::read_staged_frame(
                         &mut reader,
                         &mut s,
@@ -804,6 +828,12 @@ fn server(args: &[String]) {
                     reader
                         .set_max_frame_len(1024)
                         .unwrap_or_else(|_| fail("partial frame crossed protocol stage"));
+                    let deadline = preauth_phase_deadline(start + d);
+                    if bound_stream_to_deadline(&s, deadline, None).is_err() {
+                        preauth.release(admission);
+                        emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                        continue;
+                    }
                     let first = match preauth::read_staged_frame(
                         &mut reader,
                         &mut s,
@@ -859,6 +889,10 @@ fn server(args: &[String]) {
                         .admit_data()
                         .unwrap_or_else(|_| fail("data admission denied"));
                     preauth.release(admission);
+                    // Post-authentication phases keep the original session
+                    // deadline: restore it after the short pre-auth window.
+                    bound_stream_to_deadline(&s, start + d, None)
+                        .unwrap_or_else(|_| fail("data deadline elapsed"));
                     for _ in 0..count {
                         let frame =
                             read_frame(&mut s, max + 64).unwrap_or_else(|_| fail("bad data"));
@@ -877,7 +911,10 @@ fn server(args: &[String]) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
-                Err(_) => fail("accept failed"),
+                // P1 nit: a transient accept error (ECONNABORTED, EMFILE, ...)
+                // closes no session; back off like WouldBlock and keep serving
+                // within the session bound instead of exiting.
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
             }
         }
     } else {
@@ -891,7 +928,10 @@ fn server(args: &[String]) {
             .unwrap_or_else(|_| fail("readiness prerequisites incomplete"));
         emit_lifecycle(&lifecycle);
         let mut b = [0; 65536];
-        while start.elapsed() < d && !shutdown.load(Ordering::Acquire) {
+        // P1: labelled so a pre-authentication rejection inside the nested
+        // handshake wait can release the ticket and return to accepting
+        // rather than exiting the listener.
+        'serve_udp: while start.elapsed() < d && !shutdown.load(Ordering::Acquire) {
             if let Ok((n, peer)) = u.recv_from(&mut b) {
                 // F1 (review-2026-10-07 lane-a): admission and input-charge
                 // rejections are per-datagram — release, classify, and keep
@@ -919,12 +959,23 @@ fn server(args: &[String]) {
                         continue;
                     }
                 };
-                let response_permit_3 = preauth
-                    .charge_response(&mut admission, selection.len())
-                    .unwrap_or_else(|_| fail("pre-auth response rejected"));
-                preauth
+                let response_permit_3 =
+                    match preauth.charge_response(&mut admission, selection.len()) {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            preauth.release(admission);
+                            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                            continue 'serve_udp;
+                        }
+                    };
+                if preauth
                     .send_udp_response(&u, &selection, peer, response_permit_3)
-                    .unwrap_or_else(|_| fail("negotiation response deadline elapsed"));
+                    .is_err()
+                {
+                    preauth.release(admission);
+                    emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                    continue 'serve_udp;
+                }
                 let binding = negotiation
                     .authenticated_binding()
                     .unwrap_or_else(|_| fail("negotiation binding failed"));
@@ -936,24 +987,47 @@ fn server(args: &[String]) {
                 // Wait bounded by the session deadline instead, so a
                 // high-RTT client can still complete the handshake.
                 let handshake_deadline = start + d;
-                let (n, handshake_peer) =
-                    match recv_udp_until(&u, &mut b, handshake_deadline, &shutdown)
-                        .unwrap_or_else(|_| fail("handshake receive failed"))
-                    {
-                        UdpWait::Datagram(n, peer) => (n, peer),
-                        UdpWait::Shutdown => {
-                            emit_signal_shutdown(&lifecycle);
-                            return;
+                // P1: a stranger's datagram while waiting for the admitted
+                // peer's Noise handshake — or a deadline with no handshake at
+                // all — is a pre-auth rejection: release the ticket, classify
+                // it and return to accepting; never exit the process.
+                let n = loop {
+                    let (n, datagram_peer) =
+                        match recv_udp_until(&u, &mut b, handshake_deadline, &shutdown)
+                            .unwrap_or_else(|_| fail("handshake receive failed"))
+                        {
+                            UdpWait::Datagram(n, peer) => (n, peer),
+                            UdpWait::Shutdown => {
+                                emit_signal_shutdown(&lifecycle);
+                                return;
+                            }
+                            UdpWait::Deadline => {
+                                preauth.release(admission);
+                                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                                continue 'serve_udp;
+                            }
+                        };
+                    if datagram_peer != peer {
+                        // The stranger is charged and released under its own
+                        // pre-auth admission (bounded); the admitted peer's
+                        // handshake wait continues within the same deadline.
+                        if let Ok(mut other) =
+                            preauth.admit_carrier(preauth::CarrierKind::Udp, datagram_peer)
+                        {
+                            let _ = preauth.charge_input(&mut other, n, 64);
+                            preauth.release(other);
                         }
-                        UdpWait::Deadline => fail("handshake timeout"),
-                    };
-                if handshake_peer != peer {
-                    fail("handshake peer changed");
+                        emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                        continue;
+                    }
+                    break n;
+                };
+                if preauth.charge_input(&mut admission, n, 4096).is_err() {
+                    preauth.release(admission);
+                    emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                    continue 'serve_udp;
                 }
-                preauth
-                    .charge_input(&mut admission, n, 4096)
-                    .unwrap_or_else(|_| fail("pre-auth admission rejected"));
-                let (resp, mut ss) = ResponderHandshake::new_with_prologue_binding(
+                let (resp, mut ss) = match ResponderHandshake::new_with_prologue_binding(
                     &id,
                     policy.clone(),
                     DOMAIN,
@@ -961,13 +1035,30 @@ fn server(args: &[String]) {
                 )
                 .unwrap_or_else(|_| fail("handshake setup failed"))
                 .receive_first(&b[..n], context(0))
-                .unwrap_or_else(|_| fail("unauthorized handshake"));
-                let response_permit_4 = preauth
-                    .charge_response(&mut admission, resp.len())
-                    .unwrap_or_else(|_| fail("pre-auth response rejected"));
-                preauth
+                {
+                    Ok(completed) => completed,
+                    Err(_) => {
+                        preauth.release(admission);
+                        emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                        continue 'serve_udp;
+                    }
+                };
+                let response_permit_4 = match preauth.charge_response(&mut admission, resp.len()) {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        preauth.release(admission);
+                        emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                        continue 'serve_udp;
+                    }
+                };
+                if preauth
                     .send_udp_response(&u, &resp, peer, response_permit_4)
-                    .unwrap_or_else(|_| fail("handshake response deadline elapsed"));
+                    .is_err()
+                {
+                    preauth.release(admission);
+                    emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                    continue 'serve_udp;
+                }
                 negotiation
                     .admit_data()
                     .unwrap_or_else(|_| fail("data admission denied"));
@@ -2121,55 +2212,95 @@ fn failover_server(args: &[String]) {
         if secure.is_none() {
             if let Ok((n, peer)) = udp.recv_from(&mut buf) {
                 let datagram = &buf[..n];
-                if let Some(pending_state) = pending.as_mut() {
-                    if peer != pending_state.peer {
-                        continue;
-                    }
+                let pending_owner = pending.as_ref().map(|state| state.peer);
+                if pending_owner == Some(peer) {
+                    // P1: take the pending state out of the single slot before
+                    // handling it, so every rejection path releases the ticket
+                    // and a failed negotiation can never hold the slot, starve a
+                    // fresh peer, or exit the server.
+                    let mut pending_state = pending.take().expect("owner checked above");
                     // Charge this received datagram exactly once before any
                     // duplicate/Noise classification. The conservative work
                     // ceiling covers both paths; the packet is not charged
                     // again below.
-                    preauth
+                    if preauth
                         .charge_input(&mut pending_state.admission, n, 4096)
-                        .unwrap_or_else(|_| fail("pre-auth admission rejected"));
+                        .is_err()
+                    {
+                        preauth.release(pending_state.admission);
+                        emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                        continue;
+                    }
                     if datagram == pending_state.hello.as_slice() {
-                        let response_permit_5 = preauth
-                            .charge_response(
-                                &mut pending_state.admission,
-                                pending_state.selection.len(),
-                            )
-                            .unwrap_or_else(|_| fail("pre-auth response rejected"));
-                        preauth
+                        let response_permit_5 = match preauth.charge_response(
+                            &mut pending_state.admission,
+                            pending_state.selection.len(),
+                        ) {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                preauth.release(pending_state.admission);
+                                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                                continue;
+                            }
+                        };
+                        if preauth
                             .send_udp_response(
                                 &udp,
                                 &pending_state.selection,
                                 peer,
                                 response_permit_5,
                             )
-                            .unwrap_or_else(|_| fail("pre-auth response deadline elapsed"));
+                            .is_err()
+                        {
+                            preauth.release(pending_state.admission);
+                            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                            continue;
+                        }
+                        // A retried hello keeps the slot it already owns.
+                        pending = Some(pending_state);
                         emit_diagnostic(args, "server", "udp_selection_retried", 0, "");
                         continue;
                     }
-                    let (resp, ss) = ResponderHandshake::new_with_prologue_binding(
+                    let (resp, ss) = match ResponderHandshake::new_with_prologue_binding(
                         &id,
                         policy.clone(),
                         DOMAIN,
                         &pending_state.binding,
                     )
-                    .unwrap()
+                    .unwrap_or_else(|_| fail("handshake setup failed"))
                     .receive_first(datagram, context(1))
-                    .unwrap_or_else(|_| fail("unauthorized UDP handshake"));
-                    let response_permit = preauth
-                        .charge_response(&mut pending_state.admission, resp.len())
-                        .unwrap_or_else(|_| fail("pre-auth response rejected"));
+                    {
+                        Ok(completed) => completed,
+                        Err(_) => {
+                            preauth.release(pending_state.admission);
+                            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                            continue;
+                        }
+                    };
+                    let response_permit =
+                        match preauth.charge_response(&mut pending_state.admission, resp.len()) {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                preauth.release(pending_state.admission);
+                                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                                continue;
+                            }
+                        };
                     if !args.iter().any(|a| a == "--drop-first-udp-noise-response") {
-                        preauth
+                        if preauth
                             .send_udp_response(&udp, &resp, peer, response_permit)
-                            .unwrap_or_else(|_| fail("pre-auth response deadline elapsed"));
+                            .is_err()
+                        {
+                            preauth.release(pending_state.admission);
+                            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                            continue;
+                        }
                     } else {
-                        preauth
-                            .suppress_charged_response(response_permit)
-                            .unwrap_or_else(|_| fail("pre-auth response suppression failed"));
+                        if preauth.suppress_charged_response(response_permit).is_err() {
+                            preauth.release(pending_state.admission);
+                            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                            continue;
+                        }
                         emit_diagnostic(args, "server", "udp_noise_response_dropped", 0, "");
                     }
                     guard = Some(
@@ -2182,7 +2313,7 @@ fn failover_server(args: &[String]) {
                     );
                     handshake_cache = Some((datagram.to_vec(), resp));
                     secure = Some((ss, peer));
-                    let mut authenticated = pending.take().expect("pending state exists");
+                    let mut authenticated = pending_state;
                     preauth
                         .dequeue(&mut authenticated.queue)
                         .unwrap_or_else(|_| fail("pre-auth queue release failed"));
@@ -2219,31 +2350,48 @@ fn failover_server(args: &[String]) {
                             .to_vec();
                         diag.event(args, "server_recv");
                         emit_diagnostic(args, "server", "udp_hello_received", 0, "");
-                        let response_permit =
-                            match preauth.charge_response(&mut admission, selection.len()) {
-                                Ok(permit) => permit,
-                                Err(_) => {
-                                    preauth.release(admission);
-                                    continue;
-                                }
-                            };
+                        let response_permit = match preauth
+                            .charge_response(&mut admission, selection.len())
+                        {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                preauth.release(admission);
+                                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                                continue;
+                            }
+                        };
                         if !args.iter().any(|a| a == "--drop-first-udp-selection") {
-                            preauth
+                            if preauth
                                 .send_udp_response(&udp, &selection, peer, response_permit)
-                                .unwrap_or_else(|_| fail("pre-auth response deadline elapsed"));
+                                .is_err()
+                            {
+                                preauth.release(admission);
+                                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                                continue;
+                            }
                         } else {
-                            preauth
-                                .suppress_charged_response(response_permit)
-                                .unwrap_or_else(|_| fail("pre-auth response suppression failed"));
+                            if preauth.suppress_charged_response(response_permit).is_err() {
+                                preauth.release(admission);
+                                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                                continue;
+                            }
                             emit_diagnostic(args, "server", "udp_selection_dropped", 0, "");
                         }
                         let queue = match preauth.enqueue(&mut admission) {
                             Ok(queue) => queue,
                             Err(_) => {
                                 preauth.release(admission);
+                                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
                                 continue;
                             }
                         };
+                        // P1: a fresh peer's valid hello takes the single pending
+                        // slot instead of being silently dropped behind an older
+                        // owner. The replaced owner's ticket (including its queued
+                        // accounting) is released; preauth limits are unchanged.
+                        if let Some(old_pending) = pending.take() {
+                            preauth.release(old_pending.admission);
+                        }
                         pending = Some(PendingUdpNegotiation {
                             peer,
                             hello: datagram.to_vec(),
@@ -2307,20 +2455,34 @@ fn failover_server(args: &[String]) {
                     );
                     continue;
                 }
-                if let Some((first, response)) = handshake_cache.as_ref() {
-                    if buf[..n] == first[..] {
-                        let admission = handshake_admission
-                            .as_mut()
-                            .unwrap_or_else(|| fail("pre-auth cached retry owner missing"));
-                        let permit = preauth
-                            .charge_response(admission, response.len())
-                            .unwrap_or_else(|_| fail("pre-auth cached retry response rejected"));
-                        preauth
-                            .send_udp_response(&udp, response, peer, permit)
-                            .unwrap_or_else(|_| fail("pre-auth cached retry deadline elapsed"));
-                        emit_diagnostic(args, "server", "udp_noise_response_retried", 0, "");
+                let cached_retry = handshake_cache
+                    .as_ref()
+                    .is_some_and(|(first, _)| buf[..n] == first[..]);
+                if cached_retry {
+                    let response = handshake_cache
+                        .as_ref()
+                        .map(|(_, response)| response.clone())
+                        .unwrap_or_default();
+                    let retry_sent = match handshake_admission.as_mut() {
+                        Some(admission) => match preauth.charge_response(admission, response.len())
+                        {
+                            Ok(permit) => preauth
+                                .send_udp_response(&udp, &response, peer, permit)
+                                .is_ok(),
+                            Err(_) => false,
+                        },
+                        None => false,
+                    };
+                    if !retry_sent {
+                        if let Some(admission) = handshake_admission.take() {
+                            preauth.release(admission);
+                        }
+                        handshake_cache = None;
+                        emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
                         continue;
                     }
+                    emit_diagnostic(args, "server", "udp_noise_response_retried", 0, "");
+                    continue;
                 }
                 emit_diagnostic(
                     args,
@@ -2644,7 +2806,9 @@ fn failover_server(args: &[String]) {
                     continue;
                 }
             };
-            if bound_stream_to_deadline(&stream, experiment_deadline, None).is_err() {
+            if bound_stream_to_deadline(&stream, preauth_phase_deadline(experiment_deadline), None)
+                .is_err()
+            {
                 preauth.release(admission);
                 emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
                 continue;
@@ -2654,7 +2818,7 @@ fn failover_server(args: &[String]) {
                 &mut reader,
                 &mut stream,
                 MAX_NEGOTIATION_FRAME,
-                experiment_deadline,
+                preauth_phase_deadline(experiment_deadline),
                 &mut preauth,
                 &mut admission,
                 64,
@@ -2678,7 +2842,9 @@ fn failover_server(args: &[String]) {
                     continue;
                 }
             };
-            if bound_stream_to_deadline(&stream, experiment_deadline, None).is_err() {
+            if bound_stream_to_deadline(&stream, preauth_phase_deadline(experiment_deadline), None)
+                .is_err()
+            {
                 preauth.release(admission);
                 emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
                 continue;
@@ -2704,7 +2870,9 @@ fn failover_server(args: &[String]) {
                 .authenticated_binding()
                 .unwrap_or_else(|_| fail("negotiation binding failed"));
             println!("carrier_event name=tcp_negotiated session=7001 generation=1 version=0");
-            if bound_stream_to_deadline(&stream, experiment_deadline, None).is_err() {
+            if bound_stream_to_deadline(&stream, preauth_phase_deadline(experiment_deadline), None)
+                .is_err()
+            {
                 preauth.release(admission);
                 emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
                 continue;
@@ -2716,7 +2884,7 @@ fn failover_server(args: &[String]) {
                 &mut reader,
                 &mut stream,
                 1024,
-                experiment_deadline,
+                preauth_phase_deadline(experiment_deadline),
                 &mut preauth,
                 &mut admission,
                 64,
@@ -5605,48 +5773,126 @@ fn endpoint_rebind_server(args: &[String]) {
     emit_diagnostic(args, "server", "start", 0, ",\"mode\":\"endpoint_rebind\"");
     println!("endpoint_rebind_server_ready");
 
-    let (n, endpoint_a) = socket
-        .recv_from(&mut buf)
-        .unwrap_or_else(|_| fail("endpoint A negotiation timeout"));
-    let mut admission = preauth
-        .admit_carrier(preauth::CarrierKind::Udp, endpoint_a)
-        .unwrap_or_else(|_| fail("pre-auth admission rejected"));
-    preauth
-        .charge_input(&mut admission, n, 64)
-        .unwrap_or_else(|_| fail("pre-auth admission rejected"));
-    let mut negotiation =
-        VersionNegotiator::new(NegotiationRole::Server, SUPPORTED_VERSIONS).unwrap();
-    let selection = negotiation
-        .server_accept_hello(&buf[..n])
-        .unwrap_or_else(|_| fail("endpoint A negotiation rejected"));
-    let selection_permit = preauth
-        .charge_response(&mut admission, selection.len())
-        .unwrap_or_else(|_| fail("pre-auth response rejected"));
-    preauth
-        .send_udp_response(&socket, &selection, endpoint_a, selection_permit)
-        .unwrap_or_else(|_| fail("pre-auth response deadline elapsed"));
-    let binding = negotiation.authenticated_binding().unwrap();
-    let (n, source) = socket
-        .recv_from(&mut buf)
-        .unwrap_or_else(|_| fail("endpoint A handshake timeout"));
-    if source != endpoint_a {
-        fail("endpoint A changed before authentication")
-    }
-    preauth
-        .charge_input(&mut admission, n, 4096)
-        .unwrap_or_else(|_| fail("pre-auth admission rejected"));
-    let (response, mut secure) =
-        ResponderHandshake::new_with_prologue_binding(&id, policy, DOMAIN, binding.as_bytes())
-            .unwrap()
-            .receive_first(&buf[..n], context(1))
-            .unwrap_or_else(|_| fail("endpoint A authentication rejected"));
-    let response_permit = preauth
-        .charge_response(&mut admission, response.len())
-        .unwrap_or_else(|_| fail("pre-auth response rejected"));
-    preauth
-        .send_udp_response(&socket, &response, endpoint_a, response_permit)
-        .unwrap_or_else(|_| fail("pre-auth response deadline elapsed"));
-    preauth.release(admission);
+    // P1: endpoint A negotiation is a bounded retry loop. Any unauthenticated
+    // datagram that fails negotiation, the Noise handshake, or the admission
+    // accounting is released, classified as malformed_or_unadmitted, and the
+    // server returns to waiting for endpoint A within the experiment deadline;
+    // one stranger packet (or a valid hello followed by garbage) must not end
+    // the run.
+    let negotiation_deadline = Instant::now() + Duration::from_secs(secs);
+    let (endpoint_a, mut secure) = loop {
+        if Instant::now() >= negotiation_deadline {
+            fail("endpoint A negotiation timeout")
+        }
+        let (n, endpoint_a) = socket
+            .recv_from(&mut buf)
+            .unwrap_or_else(|_| fail("endpoint A negotiation timeout"));
+        let mut admission = match preauth.admit_carrier(preauth::CarrierKind::Udp, endpoint_a) {
+            Ok(admission) => admission,
+            Err(_) => {
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
+        };
+        if preauth.charge_input(&mut admission, n, 64).is_err() {
+            preauth.release(admission);
+            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+            continue;
+        }
+        let mut negotiation =
+            VersionNegotiator::new(NegotiationRole::Server, SUPPORTED_VERSIONS).unwrap();
+        let selection = match negotiation.server_accept_hello(&buf[..n]) {
+            Ok(selection) => selection,
+            Err(_) => {
+                preauth.release(admission);
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
+        };
+        let selection_permit = match preauth.charge_response(&mut admission, selection.len()) {
+            Ok(permit) => permit,
+            Err(_) => {
+                preauth.release(admission);
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
+        };
+        if preauth
+            .send_udp_response(&socket, &selection, endpoint_a, selection_permit)
+            .is_err()
+        {
+            preauth.release(admission);
+            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+            continue;
+        }
+        let binding = negotiation.authenticated_binding().unwrap();
+        // Wait for the Noise handshake from endpoint A. A stranger's datagram
+        // is charged and released under its own admission and never replaces
+        // or ends the admitted endpoint's wait (same negotiation deadline).
+        let n = loop {
+            if Instant::now() >= negotiation_deadline {
+                preauth.release(admission);
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                fail("endpoint A handshake timeout")
+            }
+            let (n, source) = match socket.recv_from(&mut buf) {
+                Ok(received) => received,
+                Err(_) => {
+                    preauth.release(admission);
+                    emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                    fail("endpoint A handshake timeout")
+                }
+            };
+            if source != endpoint_a {
+                if let Ok(mut other) = preauth.admit_carrier(preauth::CarrierKind::Udp, source) {
+                    let _ = preauth.charge_input(&mut other, n, 64);
+                    preauth.release(other);
+                }
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
+            break n;
+        };
+        if preauth.charge_input(&mut admission, n, 4096).is_err() {
+            preauth.release(admission);
+            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+            continue;
+        }
+        let (response, secure) = match ResponderHandshake::new_with_prologue_binding(
+            &id,
+            policy.clone(),
+            DOMAIN,
+            binding.as_bytes(),
+        )
+        .unwrap_or_else(|_| fail("handshake setup failed"))
+        .receive_first(&buf[..n], context(1))
+        {
+            Ok(completed) => completed,
+            Err(_) => {
+                preauth.release(admission);
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
+        };
+        let response_permit = match preauth.charge_response(&mut admission, response.len()) {
+            Ok(permit) => permit,
+            Err(_) => {
+                preauth.release(admission);
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
+        };
+        if preauth
+            .send_udp_response(&socket, &response, endpoint_a, response_permit)
+            .is_err()
+        {
+            preauth.release(admission);
+            emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+            continue;
+        }
+        preauth.release(admission);
+        break (endpoint_a, secure);
+    };
 
     let mut runtime = SessionRuntime::new(SessionId(7001), runtime_limits(bytes, 2), 0).unwrap();
     runtime.open_stream(StreamId(1), 0).unwrap();
