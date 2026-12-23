@@ -2200,3 +2200,126 @@ offset 0。三条机制：
 删去客户端初始循环的 clamp + PTO 臂、服务端 `rejected_reason` /
 `udp_record_rejected` 与额度耗尽释放分支即可回到 `e3b3dec` 行为；非
 `--reliable-udp` 路径不经过这些代码。
+
+## 2026-12-23 — D080：v1 规范冻结（候选）——规范面、冻结点与不涵盖的东西
+
+**Status: Accepted（候选冻结；授权来源 = maintainer 2026-12-22「我全部给你授权 …
+下一个目标就是发布」）**
+
+**这是什么。** 把 `docs/specs/nekomusume-session-v0.md` 的「暂定」升级为
+`docs/specs/nekomusume-v1.md` 的 **v1 冻结候选**：逐条标 **[N]**（normative，
+冻结）/ **[I]**（informative）/ **[NC]**（v1 不承诺），并给出冻结点、冻结范围与
+差异台账（`docs/specs/v1-freeze-gaps.md`）。冻结 = v1 的字节文法与语义**不再改**；
+任何 **[N]** 条款的改动需要新的编号决定 + 新版本（v1.1…）。
+
+**这不是什么（诚实边界）。** 这是内部冻结 + 内部 reviewer 复核，**不是外部安全审计、
+不是安全批准、不是发布决定、不是生产就绪、不是可达性/性能结论**，也不声称与任何
+旧冻结版本互通（不存在旧冻结版本）。`docs/status.md` 的 N0 向量
+（`RELEASE_CANDIDATE=false` / `PRODUCTION_READY=false` / `FREEZE=false` /
+`RELEASED=false`）与 `reachability`、`production` 两行的 `blocked` **一律不变**；
+唯一的语料级 `freeze=true` 仍是 42 条 canonical vector corpus（`canonical-vectors-v1.md`）。
+
+**冻结点。** 源码树 `a52986c`（已合并 D079 的 `fix/reliable-udp-initial-reorder`）
++ 添加 `docs/specs/nekomusume-v1.md` 的提交。
+
+**冻结的规范面（v1 `[N]` 条款，详见 v1 文档）**：
+
+- 外层 NK record（`NK || 0x00 || type || flags=0 || u32be len || payload ≤4096`）、
+  `varint`（canonical LEB128）、Frame list 语法（type 低位 ignorable、0xf0..=0xff
+  reserved、64 frame ×1024 B，含 `Datagram` 0x0c）。
+- N1 版本协商（`N1` hello/response、≤16 版本、最高共同版本、binding transcript
+  字节）。
+- Noise `Noise_IK_25519_ChaChaPoly_SHA256`、prologue 构成与 binding 嵌入、
+  26 字节 `RecordContext`、record 封套
+  `sequence:u64be || AEAD(context || plaintext)`、replay window 64、
+  `key_phase` 0→1 单次更新、unreliable datagram 1200/1250、batch ≤64 /
+  `MAX_BATCH_PLAINTEXT = 65535−26`、`seal_large ≤28672`。
+- `ProcessMessage` 字节文法（`NK || 0x01 || kind 1..7`，各 kind 精确长度）——
+  **这是活路径实际使用的应用文法**；Frame list 语法「已定义但当前无活路径使用」。
+- Session 语义（stream/offset、delivery evidence、epoch 单调、RuntimeLimits 默认与
+  硬上限、D078 保留有界性 `EVENT_HISTORY_CAP=4096`）。
+- Carrier：UDP 数据报（一字报一 record，**packet number = 封套前 8 字节 sequence**，
+  活路径不加额外 header）、reliable-UDP 恢复（ACK payload 字节文法、threshold 3 /
+  9/8、PTO 公式、Reno 10/2 MSS、4096/65536 等状态上限）、TCP 4 字节 BE 长度帧、
+  failover/readiness（3 次 probe、1 s/3 s 界）、migration-back 非自动、resume
+  binding、endpoint-rebind、multistream、PLPMTUD（`PLPMTUD_MAX_MTU=1500`、
+  1422/1402）、预认证额度（8192 B/4 包/2048 B/4 响应包 及 process 级默认值）。
+- 错误与拒绝语义（统一 `SessionRejected`、拒绝非变更、超限先于 open/replay、
+  3 次 malformed 后 fail-closed）。
+
+**不涵盖（v1 `[NC]` / §12）**：ICMP/raw-IP/GRE/ESP/SCTP/DCCP carrier（见 D081 与
+`docs/notes/icmp-carrier-feasibility-20261223.md`）、流量拟态、FEC 启用、并发多路径、
+0-RTT、SOCKS5 入口与任何 proxy/tunnel 形态、NAT 穿透/发现、key rotation 超过一次
+phase、持久化与重启恢复、IPv6 可达性、性能/公平性/Hysteria2 比较、特权端口与端口
+hopping、与旧冻结版本互通。任何「安全审计通过」「生产就绪」的措辞都不由本决定产生。
+
+**既有 spec 文本的处理。** `docs/spec/m0-wire-format.md`、`m2-*.md`、`m3-*.md`、
+`m4-*.md`、`m5-release-readiness-gate.md`、`docs/specs/nekomusume-session-v0.md`
+**正文不改**（是历史证据）；本文件与 v1 `[N]` 冲突时以 v1 为准，逐条对照写在 v1 §14
+与 `docs/specs/v1-freeze-gaps.md`。`m5` gate 的 `Status: blocked` 未动。
+
+**canonical vectors。** 冻结**引用**现有 42 条 / 10 域语料
+（`fixtures/canonical-vectors.v1.json`，`corpus_sha256=f12030c5…`，内容寻址）——
+**不改任何一行**（改一行就是新身份）。覆盖情况与缺口见 gaps §7：`ack` /
+`reliable_udp` / `datagram` / `key_update` / `carrier_transition` 五个域目前是
+`state_only`（无字节向量），wire ACK payload、packet header、`ProcessMessage`
+7 kinds、negotiation binding 的字节向量作为**独立 v2 候选向量集**提议，不并入
+v1 corpus。
+
+**证据。** 本决定只改文档：`docs/specs/nekomusume-v1.md`（新增）、
+`docs/specs/v1-freeze-gaps.md`（新增）、`docs/notes/icmp-carrier-feasibility-20261223.md`
+（新增）、`docs/decisions.md`（D080/D081）、`docs/status.md`（仅加「提议」段，不改表）。
+`docs/specs/v1-freeze-gaps.md` 的差异逐条对照 `crates/neko-wire`、`neko-session`、
+`neko-crypto`、`neko-reliable`、`neko-carrier`、`neko-cli` 源码。
+
+**门禁（docs-only，无 `crates/` 改动）。** 本分支不触碰任何 `.rs` / `Cargo.*` /
+`fixtures/`：`git diff a52986c..HEAD --stat` 只有 5 个文档文件；`a52986c`（PR #26）
+的 cargo 门禁仍是对应代码树的有效门禁，未重跑（feimo 上与另一 lane 并行，不并发跑
+cargo test）。文档校验在 feimo 上逐条执行并全部通过（`check-governance-status.sh`、
+`check-era4-closure.py`、`check-evidence-manifests.py`、
+`check-preauth-responder-inventory.py`、`check-status-evidence.sh`、
+`check-status-coverage.sh`、`check-shell-syntax.sh`、`check-observability-contract.sh`、
+`check-markdown-links.sh`、`check-release-boundaries.sh`、
+`check-era4-protocol-release.sh`、`check-era3-capabilities.sh`、`check-plan-sync.sh`、
+`check-decision-index.sh`（79 条）、`validate-canonical-vectors.py`（42 条 / 10 域 /
+freeze=true）、`generate-canonical-review.py --check`）。
+
+**回滚。** 删除新增的三份文档与 D080/D081 两条记录、撤回 `status.md` 的提议段即可
+回到 `a52986c` 的文档状态；无代码依赖，无行为变化。
+
+## 2026-12-23 — D081：v1 端口与封装决定（原生 UDP/TCP 专属端口，不套协议）
+
+**Status: Accepted**
+
+**封装：不套协议。** Nekomusume v1 直接跑在自己的 UDP / TCP 端口上：加密 record 就是
+UDP 数据报载荷或 TCP 长度帧载荷（v1 §2.1）。v1 不把流量放进 TLS / QUIC / HTTP/1.1 /
+HTTP/2 / HTTP/3 / WebSocket，也不封装在别的协议（GRE / ESP / IP-in-IP / 第三方隧道）里。
+这条是规范面要求（v1 §2.1 **[N]**），不是未来计划。
+
+**端口计划（要求：别协议套协议 + 顺延端口开单独的）。**
+
+- **保留 v1 默认端口对**：`--udp-port 40081`、`--tcp-port 40080`（与当前实现默认一致，
+  不发明新数字）。
+- **放开为任意非特权端口**：`--udp-port` / `--tcp-port` 接受 `1024..=65535`；
+  `<1024`（特权端口）需每次显式授权（`docs/standing-vps-lab-authorization.md` §5 已有
+  该条），v1 默认不允许。两端的端口由带外约定，v1 规范本身不约束端口号。
+- **现状限制**：`40080..=40100` 是研究期硬编码，位于 `crates/neko-cli/src/main.rs`
+  的 5 处校验（`553-554` 端口范围与 `MAX_PORT`、`1965` failover、`3615` client、
+  `5509` probe）与 capabilities 报告的 3 处（`123`、`169`、`178`）；默认值在
+  `1959-1962`、`3609-3612`、`5506`、`5895`。`docs/spec/m5-release-readiness-gate.md`
+  与 `docs/status.md` 的 cli 行也写着 40080–40100。
+- **本分支不改代码**（docs only）。实现改动另开一个 fix 分支/PR：把 5 处校验改为
+  「非特权端口即可」，capabilities 的 `port_min/port_max` 改为 `1024/65535`，
+  同步更新 `m5` 句与 `status.md` cli 行的「1-1200 bytes / 1-30s duration」口径
+  （见 gaps D1 #33/#34/#36）；测试需覆盖：非特权高位端口可用、`<1024` 拒绝、
+  默认端口不变、研究范围 40080–40100 仍可用。
+- **顺延端口 / 多端口并行（仅设计提议，不实现）**：需要多端口时，从同一默认对顺延
+  （例如一对 `(udp, tcp)` 保持相差 1），由调用方显式选一对端口并在两端同时配置；
+  v1 不定义自动端口探测、端口 hopping 或多端口负载均衡（v1 §12 **[NC]**）。
+
+**ICMP：不作为 v1 carrier。** 可行性结论、权限/限速/middlebox/MTU/检测风险与「可做
+显式 opt-in 实验级 spike、不进发布阻断项」的建议见
+`docs/notes/icmp-carrier-feasibility-20261223.md`；D067「未认证 ICMP 不作 trust 输入」
+继续有效。
+
+**回滚。** 本决定本身不改代码与端口行为；回滚 = 删除本条与 v1 §2.3 的端口段落。
