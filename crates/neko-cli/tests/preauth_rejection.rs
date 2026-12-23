@@ -1252,27 +1252,36 @@ fn multistream_server_silent_stranger_does_not_block_legit_client() {
         "multistream server died on a silent TCP stranger"
     );
 
-    legit_client_succeeds(&[
-        "multistream".to_string(),
-        "--mode".into(),
-        "client".into(),
-        "--addr".into(),
-        addr,
-        "--streams".into(),
-        "1".into(),
-        "--records".into(),
-        "1".into(),
-        "--bytes".into(),
-        "16".into(),
-        "--session-window".into(),
-        "17".into(),
-        "--stream-window".into(),
-        "17".into(),
-        "--identity".into(),
-        client_identity.to_string_lossy().into_owned(),
-        "--server-key".into(),
-        server_key,
-    ]);
+    let client = bounded_client_output(
+        &[
+            "multistream".to_string(),
+            "--mode".into(),
+            "client".into(),
+            "--addr".into(),
+            addr,
+            "--streams".into(),
+            "1".into(),
+            "--records".into(),
+            "1".into(),
+            "--bytes".into(),
+            "16".into(),
+            "--session-window".into(),
+            "17".into(),
+            "--stream-window".into(),
+            "17".into(),
+            "--identity".into(),
+            client_identity.to_string_lossy().into_owned(),
+            "--server-key".into(),
+            server_key,
+        ],
+        Duration::from_secs(10),
+    );
+    assert!(
+        client.status.success(),
+        "legitimate multistream client failed behind a silent TCP stranger: stdout={} stderr={}",
+        String::from_utf8_lossy(&client.stdout),
+        String::from_utf8_lossy(&client.stderr)
+    );
     drop(silent);
     let status = server.exit_bounded(Duration::from_secs(10));
     assert!(status.success(), "multistream server did not exit cleanly");
