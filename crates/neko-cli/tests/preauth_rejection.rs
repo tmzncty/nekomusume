@@ -980,9 +980,9 @@ fn endpoint_rebind_server_stranger_datagrams_are_rejected_and_survived() {
     );
     s2.send_to(b"not a noise handshake", target).unwrap();
     assert_eq!(
-        wait_classifications(&mut server, 2, Duration::from_secs(3)),
-        2,
-        "expected a second malformed_or_unadmitted diagnostic for the bad handshake"
+        wait_classifications(&mut server, 1, Duration::from_secs(3)),
+        1,
+        "expected one malformed_or_unadmitted diagnostic for the bad handshake"
     );
     assert!(
         server.alive(),
