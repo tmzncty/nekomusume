@@ -3740,8 +3740,8 @@ impl Read for DeadlineReader<'_> {
 /// growing backoff), and the whole negotiation + Noise exchange shares one
 /// [`UDP_HANDSHAKE_DEADLINE`] (4000 ms, from before the first hello send).
 /// 450 ms keeps four consecutive lost flights (4 × 450 = 1800 ms) inside the
-/// D082 UDP pre-auth idle window (2000 ms); 4000 ms admits at most nine
-/// flights (0, 450, …, 3600 ms), inside the 12-flight UDP per-ticket
+/// D082 UDP pre-auth idle window (2000 ms); 4000 ms admits at most ten
+/// flights over the two phases, inside the 12-flight UDP per-ticket
 /// pre-auth ceiling (`PreauthLimits::UDP_RETRY`).
 ///
 /// The Noise receive loop pre-filters frames: a late retransmitted
