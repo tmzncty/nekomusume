@@ -1,10 +1,19 @@
 # ICMP carrier feasibility — one-page memo (2026-12-23)
 
-**Question (maintainer): can ICMP actually carry data?**
+**Question (maintainer): can ICMP actually carry data? And why is it in the
+picture at all?**
 
-**Conclusion: yes technically, but v1 does not adopt it as a carrier.** It stays
-outside the v1 contract (D080 §12, D081), may be explored later as an explicit
-opt-in experimental spike, and is not a release blocker.
+**Position (maintainer, 2026-12-23): "这个东西讲的就是存活，所以我才把 ICMP 加进去，
+只要能活着，那就真的能传输。"**
+
+Survival is Nekomusume's core goal, and multi-carrier is the necessary shape of
+that road: **UDP primary, TCP fallback, ICMP as the last resort**. ICMP is
+therefore not ruled out by ambition — it is a **Tier-1 "last-resort" carrier on
+the post-v1 roadmap: opt-in, experimental, explicit flag, disabled by default**.
+It is not a v1 default capability and not a v1 release blocker. Adopting ICMP as
+a v1 default is still not recommended today, for the concrete reasons below
+(privileges, rate limiting/drops, middleboxes, MTU, tunnel detection) — those
+facts are unchanged and stated as facts.
 
 ## 1. Technical feasibility (yes, with conditions)
 
@@ -37,6 +46,9 @@ opt-in experimental spike, and is not a release blocker.
 - **Rate limiting and filtering.** Many networks and providers rate-limit or
   drop ICMP Echo (frequently to a few packets per second, sometimes to zero).
   A carrier that needs sustained packet-per-second throughput is a poor fit.
+  As a *last resort* that carries low-volume liveness/control traffic when UDP
+  and TCP are both gone, a low rate limit is less fatal — but it is still a
+  throughput ceiling, not a free path.
 - **Middlebox and policy behaviour.** ICMP is often treated as diagnostic
   traffic by firewalls, NAT and polices; behaviour varies by hop and can change
   over time. NAT mapping for ICMP is identifier-based, not port-based, which is
@@ -65,24 +77,55 @@ opt-in experimental spike, and is not a release blocker.
   new explicit authorization; ordinary `ping` reachability reads are diagnostic
   metadata only.
 - D067 (`docs/decisions.md`): PLPMTUD never trusts unauthenticated ICMP.
-- Maintainer 2026-12-22 authorized the v1 freeze work generally. That
-  authorization does not turn ICMP into a v1 feature; a separate explicit
-  decision would be needed before any ICMP carrier spike.
+- Maintainer 2026-12-23 positioning: survival is the core goal, therefore
+  multi-carrier (UDP / TCP / ICMP last resort) is the road; ICMP sits on the
+  post-v1 roadmap as an opt-in experimental tier-1 last-resort carrier, default
+  off, not a v1 default and not a v1 release blocker.
+- D067 stands: if an ICMP carrier is built, the ICMP payload must carry the
+  same authenticated record (`V1-5`) — ICMP is a transport, never a way around
+  authentication, and unauthenticated ICMP is never a trust input.
 
-## 4. Recommendation
+## 4. Minimal spike plan (post-v1, opt-in, bounded — not implemented here)
 
-1. **Not a v1 carrier.** No v1 clause, no conformance requirement, no release
-   blocker. Recorded as a v1 non-commitment (D080 §12, D081).
-2. **If investigated later, an explicit opt-in experimental spike only**, with
-   these preconditions before any code:
-   - a new numbered decision naming the privilege model (root/`CAP_NET_RAW` or
-     `ping_group_range`), the platforms (Linux only at first) and the scope
-     (own endpoints only, bounded, loopback/netns first);
-   - the ICMP payload must carry the same authenticated record (§5 of the v1
-     specification) — no new unauthenticated path, no trust in ICMP fields;
-   - a stated assumption that the network may drop or rate-limit ICMP, and a
-     fail-closed behaviour when it does;
-   - its own evidence record (reachability, payload ceiling, sustained rate,
-     middlebox behaviour), separate from the v1 gate.
+A bounded feasibility spike, deliberately smaller than a carrier:
+
+1. **Topology:** one host loopback/netns first, then two owned endpoints (own
+   VPS) under the standing authorization with the ICMP-specific explicit
+   authorization added; no third-party targets.
+2. **Wire:** ICMP Echo request carries a payload that is exactly one sealed
+   record (`V1-5.4`); the reply carries one sealed record in the same way. No
+   new unauthenticated path; the record's own Noise authentication and replay
+   window apply unchanged. D067 stays: ICMP fields (identifier, sequence, TTL,
+   PTB) are never trust inputs.
+3. **Privilege paths, both measured:**
+   a. `CAP_NET_RAW` raw socket (`SOCK_RAW`, `IPPROTO_ICMP`);
+   b. unprivileged ping socket (`SOCK_DGRAM`, `IPPROTO_ICMP`) with
+      `net.ipv4.ping_group_range` configured by the administrator (record the
+      kernel-rewritten identifier behaviour).
+4. **Shape:** explicit opt-in flag (default off), bounded counts/duration and
+   bounded payload size (Echo payload ≤ record budget, path-MTU-aware), one
+   owner, no daemon, no listener beyond the bounded run.
+5. **Evidence to record:** reachability per family (IPv4/IPv6), payload ceiling,
+   sustained rate vs ICMP rate limit, middlebox observations, privilege mode
+   used, and cleanup residue. Separate from the v1 gate.
+6. **Exit rule:** if the spike shows a usable bounded last-resort path, a new
+   numbered decision decides whether it becomes an experimental carrier.
+
+## 5. Recommendation
+
+1. **v1: not a default carrier, not a binding surface.** No v1 clause, no
+   conformance requirement, no release blocker. v1's "survival" = the same
+   Session surviving a carrier change (UDP ↔ TCP), which is implemented and
+   measured (`V1-1.8`). ICMP and failover-path endpoint promotion are both
+   post-v1 roadmap items (ICMP here; endpoint promotion in `V1-9.6.2`).
+2. **Post-v1 roadmap: ICMP as Tier-1 last-resort carrier** — opt-in,
+   experimental, explicit flag, default off — via the bounded spike above and a
+   new numbered decision before any code.
 3. **Never** use ICMP-derived information (PTB, echo replies, TTL) as a trust
-   input for MTU, path validation, or delivery evidence (D067 stands).
+   input for MTU, path validation, or delivery evidence (D067 stands), and
+   never let ICMP bypass the authenticated record.
+4. **No host network reconfiguration** (maintainer: "别把我网络关了就行"):
+   an ICMP (or any) experiment adds only an explicit inbound port-forward/allow
+   for its own listener; it does not modify the user's production network
+   configuration — no route/DNS/DHCP/NAT rule changes, no transparent proxy, no
+   global traffic hijack (`V1-1.10`, D081).

@@ -69,6 +69,62 @@ rejected before those checks (`V1-5.6`, `V1-6.2`).
 supersedes earlier candidate specification texts. Those texts remain in the
 repository as historical evidence and are not edited by D080.
 
+**V1-1.7 [N] v1 scope decision (maintainer, 2026-12-23).** The maintainer
+delegated the v1 scope on 2026-12-23 ("V1 我也不知道，你们自己安排吧" → decided by
+the coordinating session, recorded here and referenced from D080).
+
+**In the v1 formal surface** (the areas whose **[N]** grammars and semantics in
+§4–§11 are v1-bound):
+
+| area | v1 surface | note |
+|---|---|---|
+| failover transport core | UDP primary / TCP fallback, warm and cold switch, Session resume, `--reliable-udp` explicit opt-in | the single differentiation (`V1-1.8`) |
+| periodic | one TCP Session, duration 1–600 s, interval 100–5000 ms (§10) | |
+| address families | IPv4 and IPv6 | both in v1 scope (`V1-2.5`); per-family reachability evidence is tracked in `docs/status.md`, not claimed by this spec |
+| endpoint-rebind | `endpoint-rebind-server` / `endpoint-rebind-client` | experimental label retained; in v1 (`V1-9.6`) |
+| multistream | `multistream` | experimental label retained; in v1 (`V1-9.7`) |
+| socks entry | `socks-server` / `socks-client` | research-scope entry; in v1 as a research-scope entry (`V1-9.12`) |
+| default limits | 1170 / 30 s / 600 s and the other §10 values | the current candidate values are the v1 defaults |
+
+**Research only — not in the v1 binding surface:** `lab`, `bulk-*`,
+`NEKO_MEASUREMENT=1` relaxations (§10.2 stays research-only),
+`scheduler-fairness`, `workload`, `key-update` fixtures; PLPMTUD (D067) —
+opt-in may remain, it is not a v1 binding surface (`V1-9.8`); concurrent
+multipath (explicitly disabled, `V1-9.10`); ICMP carrier — post-v1 roadmap as
+a Tier-1 last-resort opt-in carrier (`V1-1.11`,
+`docs/notes/icmp-carrier-feasibility-20261223.md`, D081).
+
+**V1-1.8 [N] Single differentiation.** The single differentiating claim of v1
+is Session-level survival across carrier change (UDP ↔ TCP). v1 does **not**
+claim NAT mapping change inside the failover path: NAT/endpoint change is
+implemented and evidenced only by the experimental `endpoint-rebind` command,
+and failover-path endpoint promotion is a post-v1 roadmap item (`V1-9.6.2`).
+Evidence from the endpoint-rebind command is not failover NAT-capability
+evidence.
+
+**V1-1.9 [N] Labels.** The `experimental` label (endpoint-rebind, multistream)
+and the `research-scope entry` label (socks) are retained in v1: being in the
+v1 scope does not remove the label, and the label does not remove the grammar
+and semantics from the v1 scope.
+
+**V1-1.10 [N] No host network reconfiguration.** Nekomusume does not take over
+the host's networking. A run does nothing beyond binding its own socket(s) for
+its own listener/connection: the user connects out and opens one listener by an
+explicit inbound allow/port-forward. v1 does **not** modify the user's
+production network configuration — no route, DNS, DHCP, NAT-rule, firewall or
+qdisc changes, no transparent proxy, no global traffic hijack. This is a v1
+safety commitment and a non-behaviour (maintainer 2026-12-23: "别把我网络关了
+就行"). An experiment that needs anything more is outside the v1 scope.
+
+**V1-1.11 [N] Survival scope and roadmap.** v1's "survival" is: one Session
+survives a carrier change within UDP ↔ TCP (`V1-9.4`, implemented and measured).
+Two things are explicitly **post-v1 roadmap**, not v1 commitments: (a) an ICMP
+last-resort carrier — Tier-1, opt-in, experimental, default off
+(`docs/notes/icmp-carrier-feasibility-20261223.md`; survival is the design goal
+that makes multi-carrier the road, but ICMP as a v1 default is not recommended);
+(b) endpoint promotion inside the failover path (NAT mapping change is only the
+experimental `endpoint-rebind` command today — `V1-9.6.2`, `V1-1.8`).
+
 ---
 
 ## 2. Layer model and encapsulation
@@ -110,6 +166,12 @@ on them out of band".
 **V1-2.4 [NC]** Privileged ports (<1024), port hopping, multi-port
 parallelism, and running inside another protocol's encapsulation are v1
 non-commitments (§12).
+
+**V1-2.5 [N] Address families.** v1 covers IPv4 and IPv6. Both address
+families are in scope (the path-level conventions — MTU and probe bounds — are
+given in `V1-9.8`); whether a given pair of endpoints has working IPv6
+reachability is evidence tracked in `docs/status.md`, not a claim of this
+specification.
 
 ---
 
@@ -505,29 +567,44 @@ binding is validated before any resumed application data is admitted; a binding
 with a mismatched tuple, expired timestamp, or wrong phase/generation is
 rejected.
 
-### 9.6 Endpoint rebind
+### 9.6 Endpoint rebind (experimental label retained; in v1)
 
 **V1-9.6.1 [N]** A peer may change its source endpoint (NAT rebinding). A
 rebound endpoint is accepted only after verification against the same peer
 identity/tuple; old endpoint traffic is not silently mixed into the Session
-after the rebind is accepted.
+after the rebind is accepted. The `endpoint-rebind-server` /
+`endpoint-rebind-client` command is the v1 surface for this (`V1-1.7`); the
+experimental label is retained (`V1-1.9`).
 
-### 9.7 Multistream
+**V1-9.6.2 [N] Failover path does not wire endpoint promotion.** In v1 the
+NAT/endpoint-change path is implemented and evidenced only by the experimental
+`endpoint-rebind` command. The failover command does **not** promote a changed
+endpoint; failover-path endpoint promotion is a post-v1 roadmap item and no v1
+clause claims it. Endpoint-rebind script evidence must not be read as failover
+NAT capability.
+
+### 9.7 Multistream (experimental label retained; in v1)
 
 **V1-9.7.1 [N]** A Session may carry multiple streams; the stream identifier is
 the `stream_id` in the record context (`V1-5.3`) and the stream field of `Data`
 / `DeliveryAck`. Per-stream delivery evidence is independent; an ACK for one
 stream never confirms another. Default CLI ceiling: `1..=16` streams
-(`MULTISTREAM_STREAMS_MAX` in measurement mode `256`).
+(`MULTISTREAM_STREAMS_MAX` in measurement mode `256`). The `multistream`
+command is in the v1 scope with its experimental label retained (`V1-1.7`
+`V1-1.9`).
 
-### 9.8 PLPMTUD (D067)
+### 9.8 PLPMTUD (D067) — opt-in research, not a v1 binding surface
 
-**V1-9.8.1 [N]** Path MTU is raised only by an explicitly opt-in,
-authenticated `PmtuProbe`/`PmtuProbeAck` exchange (`V1-6.1` kind 6/7) bound to
-the exact `(path_generation, probe_id, probe_size)`. Unauthenticated ICMP is
-not a trust input. One probe may be outstanding; retries are bounded; a new
-path generation discards prior probe evidence. Probe plaintext bounds:
-`PLPMTUD_MAX_MTU = 1500`; `max_probe_plaintext` = 1422 (IPv4) / 1402 (IPv6).
+**V1-9.8.1 [I] Opt-in research.** PLPMTUD is an opt-in research feature, not a
+v1 binding surface (`V1-1.7`). When it is enabled, path MTU is raised only by
+an explicitly opt-in, authenticated `PmtuProbe`/`PmtuProbeAck` exchange
+(`V1-6.1` kind 6/7) bound to the exact `(path_generation, probe_id, probe_size)`.
+One probe may be outstanding; retries are bounded; a new path generation
+discards prior probe evidence. Probe plaintext bounds: `PLPMTUD_MAX_MTU = 1500`;
+`max_probe_plaintext` = 1422 (IPv4) / 1402 (IPv6).
+
+**V1-9.8.2 [N] No ICMP trust.** Unauthenticated ICMP is never a trust input
+for MTU, path validation, or delivery evidence (D067).
 
 ### 9.9 FEC — v1 non-commitment
 
@@ -545,23 +622,29 @@ part of v1.
 **V1-9.11.1 [NC]** 0-RTT / early data is explicitly disabled and not part of
 v1.
 
-### 9.12 SOCKS5 entry — research scope, v1 non-commitment
+### 9.12 SOCKS5 entry — research-scope entry in v1
 
-**V1-9.12.1 [NC]** `socks-server` / `socks-client` (D071/D072) is a
-research-scope SOCKS5 CONNECT subset over a neko TCP Session: TCP-only,
-one SOCKS connection = one Session stream, explicit target allow-list, no
-authentication other than the neko Noise handshake, application record tags
-`0x00` data / `0x01` FIN / `0x02` CONNECT request / `0x03` CONNECT reply,
-`PUMP_WINDOW = 6` records, `MAX_CONNS = 16` concurrent connections. It is not
-part of the v1 wire contract and is not committed by v1.
+**V1-9.12.1 [N]** `socks-server` / `socks-client` (D071/D072) is in the v1
+scope as a **research-scope entry** (`V1-1.7`, `V1-1.9`): a SOCKS5 CONNECT
+subset over a neko TCP Session — TCP-only, one SOCKS connection = one Session
+stream, explicit target allow-list (no entries, no start), no authentication
+other than the neko Noise handshake, application record tags `0x00` data /
+`0x01` FIN / `0x02` CONNECT request / `0x03` CONNECT reply,
+`PUMP_WINDOW = 6` records, `MAX_CONNS = 16` concurrent connections. The
+research-scope label is retained; being in the v1 scope does not claim a proxy
+or tunnel service shape beyond this research-scope entry.
 
 ---
 
 ## 10. CLI surface and limits
 
-**V1-10.1 [N] Bounded research CLI.** The CLI is a bounded probe, not a
-service. **[N]** limits below are the ceilings a v1 conformance test may rely
-on; **[I]** values are implementation detail.
+**V1-10.1 [N] Bounded CLI.** The CLI remains a bounded probe, not a service
+(no daemon, no listener beyond the bounded run); being in the v1 scope
+(`V1-1.7`) does not turn it into a service. **[N]** limits below are the
+ceilings a v1 conformance test may rely on and, for the v1-scope commands
+(failover, periodic, endpoint-rebind, multistream, socks), the current
+candidate values are the **v1 defaults**; **[I]** values are implementation
+detail.
 
 | item | value | marker |
 |---|---|---|
@@ -584,10 +667,14 @@ on; **[I]** values are implementation detail.
 | `NEKO_MEASUREMENT=1` periodic count | 65 530 | [I] |
 | `NEKO_MEASUREMENT=1` periodic bytes | 32 MiB | [I] |
 | `NEKO_MEASUREMENT=1` multistream streams | 256 | [I] |
+| address families | IPv4, IPv6 (`V1-2.5`) | [N] |
+| v1-scope commands | failover, periodic, endpoint-rebind, multistream, socks | [N] (`V1-1.7`) |
+| research-only commands | `lab`, `bulk-*`, `scheduler-fairness`, `workload`, `key-update`, `NEKO_MEASUREMENT=1` relaxations | [NC] not in the v1 binding surface |
 
 **V1-10.2 [N] Measurement mode is research-only.** `NEKO_MEASUREMENT=1`
-relaxes CLI ceilings for limit measurement only; with the variable absent or
-different from `1`, the default ceilings above always apply.
+relaxes CLI ceilings for limit measurement only and is not part of the v1
+binding surface; with the variable absent or different from `1`, the default
+ceilings above always apply.
 
 **V1-10.3 [I] Capabilities report.** `capabilities --json` emits
 `schema = nekomusume.capabilities.v1` with a secret-free limit report. The
@@ -625,23 +712,36 @@ malformed application message is observed on a connection
 v1 does not commit to any of the following; none may be inferred from a
 clause marked [N] or from code presence:
 
-1. ICMP / ICMPv6 carrier, raw-IP protocol 253/254, GRE, ESP, SCTP, DCCP
-   (`docs/notes/icmp-carrier-feasibility-20261223.md`, D081).
+1. ICMP / ICMPv6 carrier as a v1 capability (post-v1 roadmap — item 13 and
+   `V1-1.11`; `docs/notes/icmp-carrier-feasibility-20261223.md`, D081);
+   raw-IP protocol 253/254, GRE, ESP, SCTP, DCCP.
 2. Traffic appearance / protocol mimicry, padding to a fixed size, or
    decoy traffic.
 3. FEC enablement, concurrent multipath/aggregation, 0-RTT/early data.
-4. SOCKS5 entry, UDP carrier proxy entry, or any proxy/tunnel service shape.
-5. NAT traversal, hole punching, rendezvous, or automatic peer discovery.
+4. UDP carrier proxy entry (D073 deferred), or any proxy/tunnel service shape
+   beyond the in-v1 research-scope socks entry (`V1-9.12`).
+5. NAT traversal, hole punching, rendezvous, or automatic peer discovery;
+   NAT mapping change inside the failover path (endpoint change is the
+   experimental `endpoint-rebind` command only — `V1-9.6.2`; failover-path
+   endpoint promotion is a post-v1 roadmap item).
 6. Key rotation beyond one `key_phase` step (`V1-5.7`); post-quantum or
    alternate cipher suites; any trust-store or identity format.
 7. Persistence, resumption across process restart, crash recovery of keys or
    replay state.
-8. Platform coverage beyond Linux/loopback research scope; IPv6 reachability
-   evidence.
+8. Platform coverage beyond Linux (v1 covers IPv4 and IPv6 on the Linux
+   research platforms — `V1-2.5`); general IPv6 reachability evidence beyond
+   what `docs/status.md` records.
 9. Performance numbers, fairness guarantees, or any comparison with Hysteria2.
 10. Privileged ports (<1024), port hopping, or multi-port parallelism.
 11. Interoperability with any previous frozen release (none exists).
-12. A security audit statement or production-readiness statement.
+12. The research-only commands and features (`lab`, `bulk-*`,
+    `scheduler-fairness`, `workload`, `key-update`, `NEKO_MEASUREMENT=1`
+    relaxations, PLPMTUD opt-in) as part of the v1 binding surface (`V1-1.7`).
+13. An ICMP last-resort carrier in v1, and failover-path endpoint promotion —
+    both post-v1 roadmap (`V1-1.11`, `V1-9.6.2`).
+14. Host network reconfiguration: route/DNS/DHCP/NAT-rule/firewall changes,
+    transparent proxying, TUN takeover, or global traffic hijack (`V1-1.10`).
+15. A security audit statement or production-readiness statement.
 
 ---
 

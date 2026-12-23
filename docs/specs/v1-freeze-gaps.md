@@ -92,10 +92,26 @@ edited by D080; the v1 document carries the corrections in its §14.
 | G-1 | `encode_packet`/`decode_packet` exists but no live path uses it | [N] grammar, [I] usage | either use it or mark it reserved in a later revision |
 | G-2 | frame list (`neko_wire::Frame`) has no live user other than `neko-bench` | §7 [N] grammar, [I] no live user | keep reserved or retire |
 | G-3 | `ProcessMessage` kinds 4–7 (readiness, PMTU probe/ack) are exercised by dedicated tests, not by a byte-level canonical vector | [N] grammar, unit-tested | vector set proposal §7 |
-| G-4 | SOCKS5 entry is `NEKO_MEASUREMENT=1`-gated research scope | [NC] | separate decision if it should become part of a release |
+| G-4 | SOCKS5 entry is `NEKO_MEASUREMENT=1`-gated research scope | in v1 as a **research-scope entry** (scope decision 2026-12-23, V1-9.12); label retained | separate decision if it should leave research scope |
 | G-5 | ICMP / raw-IP / SCTP / DCCP carriers exist only as research entries in `carrier-architecture.md` | [NC] | ICMP memo; others not scheduled |
 | G-6 | `neko-session` ledger limits (`max_reorder` etc.) are defaults with no CLI flag | [N] defaults | none required |
 | G-7 | `docs/spec/m0-wire-format.md` item 2/3 statements are stale | corrected in §14; old text retained | do not edit old spec file |
+
+## 6.1 Scope decision (maintainer 2026-12-23)
+
+`docs/specs/nekomusume-v1.md` §1.7–§1.9 record the v1 scope decision
+(maintainer 2026-12-23, decided by the coordinating session): failover core,
+periodic, IPv4+IPv6, endpoint-rebind (experimental label retained),
+multistream (experimental label retained), socks entry (research-scope entry)
+and the current candidate limits (1170 / 30 s / 600 s) are in the v1 formal
+surface; `lab`, `bulk-*`, `NEKO_MEASUREMENT=1` relaxations,
+`scheduler-fairness`, `workload`, `key-update`, PLPMTUD (opt-in) stay
+research; concurrent multipath and ICMP stay out. The single differentiation is
+session-level survival across carrier change (UDP↔TCP); **NAT mapping change
+is not wired into the failover path** — only the experimental `endpoint-rebind`
+command has it, and failover-path endpoint promotion is a post-v1 roadmap item
+(V1-9.6.2, V1-1.8). `docs/spec/m5-release-readiness-gate.md` is unchanged
+(`Status: blocked`).
 
 ## 7. Canonical vector corpus coverage and follow-up vector proposal
 

@@ -2242,16 +2242,50 @@ offset 0。三条机制：
   活路径不加额外 header）、reliable-UDP 恢复（ACK payload 字节文法、threshold 3 /
   9/8、PTO 公式、Reno 10/2 MSS、4096/65536 等状态上限）、TCP 4 字节 BE 长度帧、
   failover/readiness（3 次 probe、1 s/3 s 界）、migration-back 非自动、resume
-  binding、endpoint-rebind、multistream、PLPMTUD（`PLPMTUD_MAX_MTU=1500`、
-  1422/1402）、预认证额度（8192 B/4 包/2048 B/4 响应包 及 process 级默认值）。
+  binding、endpoint-rebind、multistream、预认证额度（8192 B/4 包/2048 B/4 响应包
+  及 process 级默认值）。PLPMTUD 的 probe 文法与 MTU 常量（`PLPMTUD_MAX_MTU=1500`、
+  1422/1402）按 2026-12-23 范围决定列为 opt-in research、不是 v1 绑定面；其「未认证
+  ICMP 不作 trust 输入」仍是 `[N]`。
 - 错误与拒绝语义（统一 `SessionRejected`、拒绝非变更、超限先于 open/replay、
   3 次 malformed 后 fail-closed）。
 
 **不涵盖（v1 `[NC]` / §12）**：ICMP/raw-IP/GRE/ESP/SCTP/DCCP carrier（见 D081 与
 `docs/notes/icmp-carrier-feasibility-20261223.md`）、流量拟态、FEC 启用、并发多路径、
-0-RTT、SOCKS5 入口与任何 proxy/tunnel 形态、NAT 穿透/发现、key rotation 超过一次
-phase、持久化与重启恢复、IPv6 可达性、性能/公平性/Hysteria2 比较、特权端口与端口
-hopping、与旧冻结版本互通。任何「安全审计通过」「生产就绪」的措辞都不由本决定产生。
+0-RTT、UDP carrier proxy 入口与任何超出研究级 socks 入口的 proxy/tunnel 形态、NAT
+穿透/发现、**failover 路径的 NAT 映射变更/endpoint promotion**（只在 experimental 的
+`endpoint-rebind` 命令里实现，是 v1 之后 roadmap item）、key rotation 超过一次
+phase、持久化与重启恢复、性能/公平性/Hysteria2 比较、特权端口与端口 hopping、与旧
+冻结版本互通、research-only 命令（`lab`、`bulk-*`、`scheduler-fairness`、`workload`、
+`key-update`、`NEKO_MEASUREMENT=1` 放宽）与 PLPMTUD 作为绑定面。任何「安全审计通过」
+「生产就绪」的措辞都不由本决定产生。
+
+**2026-12-23 范围决定（maintainer 授权、协调会话拍板）。** 管理员 2026-12-23
+「V1 我也不知道，你们自己安排吧」→ 由 69247 拍板并写进 v1 §1.7–§1.9、§2.5、
+§9.6.2、§9.8、§9.12、§10、§12：
+
+- **进 v1 正式面**：failover 传输核心（UDP 主 / TCP 备、warm/cold 切换、Session
+  resume、`--reliable-udp` 显式 opt-in）、periodic（TCP 长会话）、**IPv4 + IPv6**、
+  endpoint-rebind（**experimental 标签保留**）、multistream（experimental 标签保留）、
+  socks 入口（**research-scope entry** 标签）、以及按现状候选值作为 v1 默认的限额
+  （1170 / 30 s / 600 s 等）。
+- **留 research、不进 v1 绑定面**：`lab`、`bulk-*`、`NEKO_MEASUREMENT=1` 放宽、
+  `scheduler-fairness` / `workload` / `key-update` fixtures、PLPMTUD（opt-in 可留）。
+- **明确 disabled / 不进 v1**：并发多路径、ICMP carrier 作为 v1 默认能力（memo）。
+- **"存活" 定位（maintainer 2026-12-23「这个东西讲的就是存活，所以我才把 ICMP 加进去，
+  只要能活着，那就真的能传输」）**：存活是 Nekomusume 的核心目标 → 多 carrier 是这条
+  路的必然（UDP 主 / TCP 备 / ICMP 最后手段）；v1 的「存活」= 同一会话跨 UDP↔TCP
+  存活（已实现、已实测，v1 §1.11、§1.8）。**ICMP 是 Tier-1「最后手段」carrier，列入
+  v1 之后的 roadmap（opt-in、实验级、显式 flag、默认关闭，不占 v1 发布阻断项）**；
+  ICMP 若做也走同一套认证（D067「未认证 ICMP 不作 trust 输入」仍成立，见 memo）。
+  **failover 路径的 endpoint promotion 同为 v1 之后 roadmap**（§1.11、§9.6.2）。
+- **网络不改（maintainer「别把我网络关了就行」）**：v1 只做自己的 socket 绑定与显式
+  入站放行/端口转发；**不修改使用者的生产网络配置**（不碰路由/DNS/DHCP/NAT 规则/
+  firewall/qdisc），不做透明代理，不劫持全局流量；Nekomusume 是使用者主动连出去
+  + 自己开一个 listener，不是接管整机网络（v1 §1.10、D081）。
+- **差异化只有一条**：会话级跨传输存活（UDP↔TCP 切换）。**NAT 映射变更目前在 failover
+  路径没有接上**（只有 experimental 的 `endpoint-rebind` 命令有）——v1 §1.8 与
+  §9.6.2 如实写「failover 路径的 endpoint promotion 是 v1 之后 roadmap item」，
+  endpoint-rebind 的脚本证据**不**写成 failover 的 NAT 能力。
 
 **既有 spec 文本的处理。** `docs/spec/m0-wire-format.md`、`m2-*.md`、`m3-*.md`、
 `m4-*.md`、`m5-release-readiness-gate.md`、`docs/specs/nekomusume-session-v0.md`
@@ -2296,6 +2330,12 @@ UDP 数据报载荷或 TCP 长度帧载荷（v1 §2.1）。v1 不把流量放进
 HTTP/2 / HTTP/3 / WebSocket，也不封装在别的协议（GRE / ESP / IP-in-IP / 第三方隧道）里。
 这条是规范面要求（v1 §2.1 **[N]**），不是未来计划。
 
+**网络不改（v1 安全承诺 / 非行为）。** 实验只增加显式的入站端口转发/放行（针对它自己的
+listener），**不修改使用者的生产网络配置**：不碰路由、DNS、DHCP、NAT 规则、firewall 或
+qdisc，不做透明代理，不劫持全局流量（v1 §1.10 **[N]**）。Nekomusume 是用它的人主动连
+出去 + 自己开一个 listener，不是接管整机网络。管理员原话「别把我网络关了就行」
+（2026-12-23）。如果某实验需要更多，那就在 v1 范围之外。
+
 **端口计划（要求：别协议套协议 + 顺延端口开单独的）。**
 
 - **保留 v1 默认端口对**：`--udp-port 40081`、`--tcp-port 40080`（与当前实现默认一致，
@@ -2317,9 +2357,11 @@ HTTP/2 / HTTP/3 / WebSocket，也不封装在别的协议（GRE / ESP / IP-in-IP
   （例如一对 `(udp, tcp)` 保持相差 1），由调用方显式选一对端口并在两端同时配置；
   v1 不定义自动端口探测、端口 hopping 或多端口负载均衡（v1 §12 **[NC]**）。
 
-**ICMP：不作为 v1 carrier。** 可行性结论、权限/限速/middlebox/MTU/检测风险与「可做
-显式 opt-in 实验级 spike、不进发布阻断项」的建议见
-`docs/notes/icmp-carrier-feasibility-20261223.md`；D067「未认证 ICMP 不作 trust 输入」
-继续有效。
+**ICMP：不作为 v1 默认 carrier，列入 v1 之后 roadmap（Tier-1 最后手段、opt-in、默认
+关闭）。** 定位（maintainer 2026-12-23）：存活是核心目标 → 多 carrier 是必然（UDP 主 /
+TCP 备 / ICMP 最后手段）；v1 的「存活」= 同一会话跨 UDP↔TCP（已实现、已实测）。可行性、
+权限（CAP_NET_RAW / `ping_group_range`）、限速/丢弃、middlebox、MTU、被当隧道盯上的
+风险与最小 spike 方案见 `docs/notes/icmp-carrier-feasibility-20261223.md`；不占 v1 发布
+阻断项；D067「未认证 ICMP 不作 trust 输入」继续有效——ICMP 若做也走同一套认证。
 
 **回滚。** 本决定本身不改代码与端口行为；回滚 = 删除本条与 v1 §2.3 的端口段落。

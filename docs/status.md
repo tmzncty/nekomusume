@@ -379,5 +379,23 @@ Rows with no proposal (`G0`, `workspace`, `preauth-admission`, `live-udp`,
 boundary text; v1 §12 [NC] records FEC, concurrent multipath, 0-RTT and the
 research-scope SOCKS5 entry as v1 non-commitments.
 
-Also proposed: no `icmp-carrier` or `socks` row is added — both stay out of the
-v1 contract (D080 §12, D081, `docs/notes/icmp-carrier-feasibility-20261223.md`).
+Also proposed: no `icmp-carrier` row is added — ICMP stays out of the v1
+contract (D080 §12, D081, `docs/notes/icmp-carrier-feasibility-20261223.md`).
+
+Scope decision note (maintainer 2026-12-23, written into v1 spec §1.7–§1.9 and
+referenced from D080; no table row changes): v1 formal surface = failover core
+(UDP primary / TCP fallback, warm+cold switch, session resume, `--reliable-udp`
+opt-in), periodic, IPv4 + IPv6, endpoint-rebind (experimental label retained),
+multistream (experimental label retained), socks entry (research-scope entry),
+and the current candidate limits as v1 defaults (1170 / 30 s / 600 s).
+Research-only, not v1-bound: `lab`, `bulk-*`, `NEKO_MEASUREMENT=1` relaxations,
+`scheduler-fairness`, `workload`, `key-update`, PLPMTUD (opt-in). Disabled / not
+v1: concurrent multipath, ICMP carrier. Differentiation = session-level survival
+across carrier change (UDP↔TCP); NAT mapping change is **not** wired into the
+failover path (only the experimental `endpoint-rebind` command) and failover
+endpoint promotion is a post-v1 roadmap item. Maintainer positioning
+2026-12-23 ("这个东西讲的就是存活，所以我才把 ICMP 加进去"): survival is the core
+goal, multi-carrier (UDP / TCP / ICMP last resort) is the road; ICMP is a
+post-v1 opt-in Tier-1 last-resort roadmap item (not a v1 default, not a release
+blocker), and v1 adds the no-host-network-reconfiguration commitment
+(`V1-1.10`). No status row changes for these either.
