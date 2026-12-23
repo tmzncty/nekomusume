@@ -318,3 +318,84 @@ classification remains `ALREADY_SUFFICIENT_FOR_BOUNDED_QUESTION`; only its
 `classification_basis` text was refreshed to record the new fixture
 capabilities and gate SHAs. No other ledger row, policy note, or governance
 flag was modified.
+
+### v1 specification freeze candidate — proposed status changes (D080/D081, awaiting reviewer)
+
+**Proposal only. No status-table state, vocabulary, N0 flag, or boundary row is
+changed by this commit.** The table above still reflects `a52986c`; this
+section lists the changes proposed for the reviewer to accept or amend, so the
+final status edit can be made in a reviewed follow-up commit. (Written as a
+list rather than a table so the status-row parsers do not read proposals as
+status rows.)
+
+Constraints the proposal respects:
+
+- the status vocabulary is exactly `implemented` / `candidate` / `provisional`
+  / `absent` / `blocked` (`scripts/check-status-evidence.sh`); there is no
+  `frozen-v1` token, and adding one would change the vocabulary and the checker
+  in a separate governance commit;
+- the N0 vector is untouched: `RELEASE_CANDIDATE=false`,
+  `PRODUCTION_READY=false`, `FREEZE=false`, `RELEASED=false`,
+  `IMPLEMENTATION_COMPLETE=true`, `CANONICAL_CORPUS_V1_FROZEN=true`;
+- `reachability` and `production` stay `blocked`; `docs/spec/m5-release-readiness-gate.md`
+  keeps `Status: blocked`.
+
+Proposed edits (state column unchanged unless noted):
+
+- `normative-spec` — evidence becomes `docs/specs/nekomusume-v1.md`; state
+  `provisional` -> `candidate` (proposed; the vocabulary has no `frozen-v1`
+  token); boundary: v1 normative freeze candidate per D080, the clauses marked
+  [N] are frozen for v1 at the freeze point `a52986c` + this commit; internal
+  reviewer review only — not an external security audit, not a release, not a
+  reachability or production approval; `nekomusume-session-v0.md` remains as
+  history.
+- `wire-codec` — add to boundary: v1 [N] grammar frozen (V1-7); the frame-list
+  grammar is defined with no live user (V1-7.2); no interoperability or
+  security claim.
+- `crypto-handshake` — add to boundary: v1 [N] Noise IK prologue/binding,
+  26-byte RecordContext, record layout, replay window 64 and single key-phase
+  step (V1-5); no security approval.
+- `session-model` — add to boundary: v1 [N] ProcessMessage grammar and
+  delivery-evidence rules (V1-6, V1-8); D068/D078 limits are the stated
+  defaults; no complete Session validation claim.
+- `carrier-model` — add to boundary: v1 [N] carrier semantics (V1-9): UDP
+  datagram, reliable-UDP recovery, TCP 4-byte frame, readiness, migration-back,
+  resume, endpoint rebind, multistream, PLPMTUD; failover timing thresholds
+  stay informative.
+- `reliable-udp` — add to boundary: v1 [N] ACK payload bytes and recovery
+  constants (V1-9.2); the packet number is the sealed record sequence (no extra
+  header on the live path).
+- `plpmtud` — add to boundary: v1 [N] PLPMTUD_MAX_MTU 1500 / probe plaintext
+  1422 (v4) 1402 (v6); unauthenticated ICMP remains untrusted.
+- `cli` — fix the limit sentence: echo 1-1200 bytes, frame-wrapped commands and
+  periodic records 1-1170, exchange duration 1-30 s, workload/periodic 1-600 s
+  (gaps #33/#34); ports 40080-40100 are the current research bound, D081 opens
+  `--udp-port/--tcp-port` to non-privileged ports in a follow-up code change.
+- `reachability`, `production` — unchanged, `blocked`.
+
+Rows with no proposal (`G0`, `workspace`, `preauth-admission`, `live-udp`,
+`unreliable-datagram`, `0rtt`, `fec`, `benchmark-fixture`,
+`concurrent-multipath`, `manager`, `live-tcp`) keep their current state and
+boundary text; v1 §12 [NC] records FEC, concurrent multipath, 0-RTT and the
+research-scope SOCKS5 entry as v1 non-commitments.
+
+Also proposed: no `icmp-carrier` row is added — ICMP stays out of the v1
+contract (D080 §12, D081, `docs/notes/icmp-carrier-feasibility-20261223.md`).
+
+Scope decision note (maintainer 2026-12-23, written into v1 spec §1.7–§1.9 and
+referenced from D080; no table row changes): v1 formal surface = failover core
+(UDP primary / TCP fallback, warm+cold switch, session resume, `--reliable-udp`
+opt-in), periodic, IPv4 + IPv6, endpoint-rebind (experimental label retained),
+multistream (experimental label retained), socks entry (research-scope entry),
+and the current candidate limits as v1 defaults (1170 / 30 s / 600 s).
+Research-only, not v1-bound: `lab`, `bulk-*`, `NEKO_MEASUREMENT=1` relaxations,
+`scheduler-fairness`, `workload`, `key-update`, PLPMTUD (opt-in). Disabled / not
+v1: concurrent multipath, ICMP carrier. Differentiation = session-level survival
+across carrier change (UDP↔TCP); NAT mapping change is **not** wired into the
+failover path (only the experimental `endpoint-rebind` command) and failover
+endpoint promotion is a post-v1 roadmap item. Maintainer positioning
+2026-12-23 ("这个东西讲的就是存活，所以我才把 ICMP 加进去"): survival is the core
+goal, multi-carrier (UDP / TCP / ICMP last resort) is the road; ICMP is a
+post-v1 opt-in Tier-1 last-resort roadmap item (not a v1 default, not a release
+blocker), and v1 adds the no-host-network-reconfiguration commitment
+(`V1-1.10`). No status row changes for these either.
