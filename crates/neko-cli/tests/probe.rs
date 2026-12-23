@@ -5653,6 +5653,10 @@ fn default_failover_path_emits_no_reliable_udp_events() {
 /// `ciphertext_bytes`), used by the relay below to tell a reliable record apart
 /// from the failover handshake datagrams.
 const RECORD_DATAGRAM_LEN_1170B: usize = 1250;
+/// `--bytes 256` sealed Data datagram length (256 + 80 bytes of framing/AEAD),
+/// used by the D082 B2 retained-budget test so the 12-packet UDP input
+/// ceiling binds before the 8192-byte per-ticket ceiling.
+const RECORD_DATAGRAM_LEN_256B: usize = 336;
 
 /// Bounded loopback UDP relay for the initial reliable-UDP fault tests.
 ///
@@ -5668,10 +5672,11 @@ enum InitialRecordFault {
     /// Deliver record 1 before record 0 — the W7 r1 reorder shape
     /// (docs/bench/evidence-gaps-20261222.md §1.1).
     SwapFirstTwoRecords,
-    /// The same reorder, delivering record 1 twice before record 0. The ticket
-    /// already charged hello and Noise-first, so record 1 + record 1 + record 0
-    /// are its 3rd/4th/5th input packets: the 5th crosses the retained
-    /// pre-auth owner's four-packet input allowance.
+    /// The same reorder, delivering record 1 ten times before record 0. The
+    /// ticket already charged hello and Noise-first, so those ten copies are
+    /// its 3rd..=12th input packets and the held record 0 is the 13th — the one
+    /// that crosses the retained pre-auth owner's D082 twelve-packet UDP input
+    /// allowance (`PreauthLimits::UDP_RETRY`).
     SwapFirstTwoRecordsAndRepeatFirst,
     /// Forward record 0, then drop every later record-length datagram: record 1
     /// is lost and no PTO retransmission can arrive.
@@ -5728,8 +5733,12 @@ fn spawn_initial_record_relay(
                     }
                 }
                 (InitialRecordFault::SwapFirstTwoRecordsAndRepeatFirst, 1) => {
-                    let _ = relay.send_to(&buf[..n], upstream);
-                    let _ = relay.send_to(&buf[..n], upstream);
+                    // D082: ten copies of record 1 occupy inputs 3..=12 of the
+                    // retained owner's 12-packet UDP profile, so the held
+                    // record 0 becomes the 13th input and is the one refused.
+                    for _ in 0..10 {
+                        let _ = relay.send_to(&buf[..n], upstream);
+                    }
                     if let Some(datagram) = held.take() {
                         let _ = relay.send_to(&datagram, upstream);
                     }
@@ -6104,10 +6113,14 @@ fn reliable_udp_initial_record_loss_stays_bounded_failure() {
 }
 #[test]
 fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
-    // B2 positive control: the retained pre-auth owner has four input packets
-    // per ticket and the UDP handshake already spent two (hello, Noise-first).
-    // The relay delivers record 1 twice before record 0, so record 1,
-    // record 1, record 0 are packets 3, 4, 5 and the 5th `charge_input` fails.
+    // B2 positive control (D082): the retained pre-auth owner has twelve input
+    // packets per UDP ticket (`PreauthLimits::UDP_RETRY`) and the UDP
+    // handshake already spent two (hello, Noise-first). The relay delivers
+    // record 1 ten times before record 0, so those ten copies are inputs
+    // 3..=12 (still accepted) and the held record 0 is the 13th `charge_input`
+    // — the one that fails. `--bytes 256` keeps the sealed record datagram at
+    // 336 bytes, so the per-ticket 8192-byte input ceiling (12 × 336 = 4032 +
+    // handshake) does not bind before the 12-packet ceiling.
     // The server must reject that datagram in bounded fashion — release the
     // retained owner once, emit `udp_preauth_input_budget_exhausted` with
     // `released:true`, keep serving — instead of ending the responder process;
@@ -6145,7 +6158,7 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
             "--count",
             "3",
             "--bytes",
-            "1170",
+            "256",
             "--duration",
             "8",
             "--udp-bind",
@@ -6166,7 +6179,7 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
         relay,
         upstream,
         InitialRecordFault::SwapFirstTwoRecordsAndRepeatFirst,
-        RECORD_DATAGRAM_LEN_1170B,
+        RECORD_DATAGRAM_LEN_256B,
     );
     let out = bounded_client_output(
         Command::new(bin).args([
@@ -6184,7 +6197,7 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
             "--count",
             "3",
             "--bytes",
-            "1170",
+            "256",
             "--duration",
             "4",
             "--reliable-udp",
@@ -6211,8 +6224,8 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
         !server_err.contains("pre-auth retained-owner input rejected"),
         "{server_err}"
     );
-    // Exactly one exhausted-allowance rejection, on the 5th packet, and the
-    // first two post-auth datagrams were charged as before.
+    // Exactly one exhausted-allowance rejection, on the 13th input packet, and
+    // the first ten post-auth datagrams were charged as before.
     assert_eq!(
         server_log
             .matches("\"event\":\"udp_preauth_input_budget_exhausted\"")
@@ -6222,7 +6235,7 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
     );
     assert!(
         server_log.contains(
-            r#""role":"server","event":"udp_preauth_input_budget_exhausted","seq":0,"ciphertext_bytes":1250,"released":true }"#
+            r#""role":"server","event":"udp_preauth_input_budget_exhausted","seq":0,"ciphertext_bytes":336,"released":true }"#
         ),
         "{server_log}"
     );
@@ -6230,13 +6243,13 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
         server_log
             .matches("\"event\":\"udp_retained_input_charged\"")
             .count(),
-        2,
+        10,
         "{server_log}"
     );
     // The first reordered delivery of record 1 is one typed Session rejection.
-    // The relayed duplicate is the same sealed datagram — same AEAD sequence
+    // Every repeated copy is the same sealed datagram — same AEAD sequence
     // number — so `open_unreliable` refuses it at the replay window BEFORE any
-    // Session decode (it is charged as the 4th input packet, but produces no
+    // Session decode (it is charged as inputs 4..=12, but produces no
     // `udp_record_rejected`); the datagram dropped at the exhausted gate gets
     // no acknowledgement either.
     assert_eq!(
@@ -6248,7 +6261,7 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
     );
     assert!(
         server_log.contains(
-            r#""role":"server","event":"udp_record_rejected","seq":0,"stream":1,"offset":1170,"len":1170,"expected":0,"reason":"Protocol" }"#
+            r#""role":"server","event":"udp_record_rejected","seq":0,"stream":1,"offset":256,"len":256,"expected":0,"reason":"Protocol" }"#
         ),
         "{server_log}"
     );
@@ -6260,7 +6273,7 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
         !server_log.contains("pre-auth retained-owner input rejected"),
         "{server_log}"
     );
-    // Three accepted records (offset 0, the retransmitted offset 1170 and the
+    // Three accepted records (offset 0, the retransmitted offset 256 and the
     // untracked record 2) get one packet ACK + one DeliveryAck each.
     assert_eq!(
         server_log
@@ -6288,7 +6301,7 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
         "{client_log}"
     );
     assert!(
-        re_ev.iter().any(|l| l.contains("\"frame\":1170 }")),
+        re_ev.iter().any(|l| l.contains("\"frame\":256 }")),
         "{client_log}"
     );
     assert!(
@@ -6296,13 +6309,13 @@ fn reliable_udp_initial_record_reorder_over_preauth_budget_stays_alive() {
         "{client_log}"
     );
     assert!(
-        client_log.contains(r#""udp_confirmed_records":2,"udp_confirmed_bytes":2340,"uncertain_records":1,"uncertain_bytes":1170,"replayed_records":1,"replayed_bytes":1170,"confirmed_records":3,"confirmed_bytes":3510,"duplicate_records":0,"duplicate_bytes":0,"lost_records":0,"lost_bytes":0,"conflicting_records":0,"conflicting_bytes":0"#),
+        client_log.contains(r#""udp_confirmed_records":2,"udp_confirmed_bytes":512,"uncertain_records":1,"uncertain_bytes":256,"replayed_records":1,"replayed_bytes":256,"confirmed_records":3,"confirmed_bytes":768,"duplicate_records":0,"duplicate_bytes":0,"lost_records":0,"lost_bytes":0,"conflicting_records":0,"conflicting_bytes":0"#),
         "{client_log}"
     );
     assert!(client_log.contains("failover_client_ok"), "{client_log}");
     assert!(
         server_log
-            .contains("failover_server_ok session=7001 records=3 application_bytes_total=3510"),
+            .contains("failover_server_ok session=7001 records=3 application_bytes_total=768"),
         "{server_log}"
     );
 }
@@ -7903,6 +7916,12 @@ fn expired_preprogress_udp_session_is_retired_before_delivery_and_fresh_handshak
             &format!("127.0.0.1:{udp}"),
             "--tcp-bind",
             &format!("127.0.0.1:{tcp}"),
+            // D082: the UDP carrier profile default idle is 2000 ms; this
+            // regression pins the pre-D082 1000 ms idle boundary through the
+            // bounded test-only override (same ProcessPreauthState for the
+            // pending ticket and the retained post-auth ticket).
+            "--test-udp-preauth-idle-ms",
+            "1000",
             "--diagnostic",
             "--experiment-id",
             "expired-preprogress-server",
@@ -8094,6 +8113,12 @@ fn cold_health_failover_after_preprogress_expiry_recovers_by_fresh_handshake() {
             &format!("127.0.0.1:{udp}"),
             "--tcp-bind",
             &format!("127.0.0.1:{tcp}"),
+            // D082: the UDP carrier profile default idle is 2000 ms; this
+            // regression pins the pre-D082 1000 ms idle boundary through the
+            // bounded test-only override (same ProcessPreauthState for the
+            // pending ticket and the retained post-auth ticket).
+            "--test-udp-preauth-idle-ms",
+            "1000",
             "--diagnostic",
             "--experiment-id",
             "expiry-resume-server",
@@ -10277,4 +10302,574 @@ fn udp_plpmtud_flag_off_sends_no_probe_and_refuses_oversize() {
     assert!(status.success(), "{log}");
     let _ = fs::remove_file(sp);
     let _ = fs::remove_file(cp);
+}
+
+// ==== D082: bounded loopback UDP impairment relay + failover handshake and
+// reliable-UDP settlement regressions (F1/F2/F3) ====
+
+/// Bounded loopback UDP impairment relay for the D082 failover handshake and
+/// settlement regressions. It binds the port the client targets (`--udp-port`)
+/// and forwards to the server's real UDP port, so no production binary needs a
+/// fault seam for delay, loss or a dropped reply.
+///
+/// - `delay_c2s` / `delay_s2c` hold each accepted datagram for that long
+///   before forwarding it (due-time queue, small bounded sleep).
+/// - `loss_percent_c2s` / `loss_percent_s2c` drop that percentage of datagrams
+///   deterministically from a seeded 64-bit xorshift.
+/// - `drop_s2c` drops server->client datagrams by 0-based ordinal over every
+///   server->client datagram the relay sees: 0 = negotiation selection,
+///   1 = Noise response, 2.. = post-auth frames in server send order (for a
+///   reliable-UDP record: Carrier packet ACK first, then Session DeliveryAck).
+struct UdpRelayFault {
+    seed: u64,
+    loss_percent_c2s: u32,
+    loss_percent_s2c: u32,
+    drop_s2c: &'static [usize],
+    delay_c2s: Duration,
+    delay_s2c: Duration,
+}
+
+fn spawn_udp_impairment_relay(
+    relay: UdpSocket,
+    upstream: std::net::SocketAddr,
+    fault: UdpRelayFault,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let relay_stop = stop.clone();
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        let mut client: Option<std::net::SocketAddr> = None;
+        let mut s2c_ordinal = 0usize;
+        let mut state = if fault.seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            fault.seed
+        };
+        let mut next_random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut delayed: Vec<(Instant, Vec<u8>, std::net::SocketAddr)> = Vec::new();
+        relay
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        while !relay_stop.load(Ordering::Acquire) {
+            let now = Instant::now();
+            let mut index = 0;
+            while index < delayed.len() {
+                if delayed[index].0 <= now {
+                    let (_, datagram, peer) = delayed.remove(index);
+                    let _ = relay.send_to(&datagram, peer);
+                } else {
+                    index += 1;
+                }
+            }
+            let Ok((n, from)) = relay.recv_from(&mut buf) else {
+                continue;
+            };
+            if from == upstream {
+                let Some(peer) = client else { continue };
+                let ordinal = s2c_ordinal;
+                s2c_ordinal += 1;
+                if fault.drop_s2c.contains(&ordinal) {
+                    continue;
+                }
+                if fault.loss_percent_s2c > 0
+                    && (next_random() % 100) < fault.loss_percent_s2c as u64
+                {
+                    continue;
+                }
+                if fault.delay_s2c.is_zero() {
+                    let _ = relay.send_to(&buf[..n], peer);
+                } else {
+                    delayed.push((Instant::now() + fault.delay_s2c, buf[..n].to_vec(), peer));
+                }
+            } else {
+                client.get_or_insert(from);
+                if fault.loss_percent_c2s > 0
+                    && (next_random() % 100) < fault.loss_percent_c2s as u64
+                {
+                    continue;
+                }
+                if fault.delay_c2s.is_zero() {
+                    let _ = relay.send_to(&buf[..n], upstream);
+                } else {
+                    delayed.push((
+                        Instant::now() + fault.delay_c2s,
+                        buf[..n].to_vec(),
+                        upstream,
+                    ));
+                }
+            }
+        }
+    });
+    (stop, handle)
+}
+
+struct RelayRunResult {
+    client_ok: bool,
+    client_log: String,
+    client_err: String,
+    server_ok: bool,
+    server_log: String,
+    server_err: String,
+}
+
+struct RelayRun<'a> {
+    name: &'a str,
+    fault: UdpRelayFault,
+    server_args: &'a [&'a str],
+    client_args: &'a [&'a str],
+    count: &'a str,
+    bytes: &'a str,
+    server_duration: &'a str,
+    client_duration: &'a str,
+    client_timeout: Duration,
+}
+
+/// Runs one loopback failover-server + impairment relay + failover-client
+/// session with `--reliable-udp --diagnostic` on both sides.
+fn run_failover_over_relay(run: RelayRun<'_>) -> RelayRunResult {
+    let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    let sp = tmp(&format!("{}-server", run.name));
+    let cp = tmp(&format!("{}-client", run.name));
+    let sk = key(bin, &sp);
+    let ck = key(bin, &cp);
+    let (udp_lease, tcp_lease) = failover_port_leases();
+    let udp = udp_lease.port();
+    let tcp = tcp_lease.port();
+    let relay = (40080..=40100)
+        .filter(|p| *p != udp && *p != tcp)
+        .find_map(|p| UdpSocket::bind(("127.0.0.1", p)).ok())
+        .expect("loopback relay port");
+    let relay_port = relay.local_addr().unwrap().port();
+    let upstream = std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), udp);
+    udp_lease.release();
+    tcp_lease.release();
+    let mut server_cmd = Command::new(bin);
+    server_cmd
+        .args([
+            "failover-server",
+            "--udp-port",
+            &udp.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--identity",
+            sp.to_str().unwrap(),
+            "--client-key",
+            &ck,
+            "--count",
+            run.count,
+            "--bytes",
+            run.bytes,
+            "--duration",
+            run.server_duration,
+            "--udp-bind",
+            &format!("127.0.0.1:{udp}"),
+            "--tcp-bind",
+            &format!("127.0.0.1:{tcp}"),
+            "--reliable-udp",
+            "--diagnostic",
+            "--experiment-id",
+            &format!("{}-server", run.name),
+        ])
+        .args(run.server_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let server = server_cmd.spawn().unwrap();
+    let server = ready_failover_server(server);
+    let (stop, relay_handle) = spawn_udp_impairment_relay(relay, upstream, run.fault);
+    let mut client_cmd = Command::new(bin);
+    client_cmd
+        .args([
+            "failover-client",
+            "--addr",
+            "127.0.0.1",
+            "--udp-port",
+            &relay_port.to_string(),
+            "--tcp-port",
+            &tcp.to_string(),
+            "--server-key",
+            &sk,
+            "--identity",
+            cp.to_str().unwrap(),
+            "--count",
+            run.count,
+            "--bytes",
+            run.bytes,
+            "--duration",
+            run.client_duration,
+            "--reliable-udp",
+            "--diagnostic",
+            "--experiment-id",
+            &format!("{}-client", run.name),
+        ])
+        .args(run.client_args);
+    let out = bounded_client_output(&mut client_cmd, run.client_timeout);
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    relay_handle.join().unwrap();
+    let (srv_status, server_log, server_err) = finish_server_with_stderr(server);
+    let _ = fs::remove_file(sp);
+    let _ = fs::remove_file(cp);
+    RelayRunResult {
+        client_ok: out.status.success(),
+        client_log: String::from_utf8_lossy(&out.stdout).to_string(),
+        client_err: String::from_utf8_lossy(&out.stderr).to_string(),
+        server_ok: srv_status.success(),
+        server_log,
+        server_err,
+    }
+}
+
+#[test]
+fn reliable_udp_handshake_survives_loopback_delay() {
+    // D082 F1: a 100 ms c2s + 150 ms s2c loopback delay makes each handshake
+    // round trip ~250 ms. The pre-D082 client retried every 100 ms, so each
+    // flight was charged two to three times and the 4-packet pre-auth ticket
+    // was spent before Noise completed (the retained owner expired/released
+    // mid-handshake and the data phase never got an answer). The bounded
+    // 450 ms / 4000 ms handshake completes in one flight per phase, and the
+    // UDP profile's 2000 ms idle window never expires (`udp_preprogress_expired`
+    // must stay absent).
+    let r = run_failover_over_relay(RelayRun {
+        name: "d082-delay",
+        fault: UdpRelayFault {
+            seed: 0,
+            loss_percent_c2s: 0,
+            loss_percent_s2c: 0,
+            drop_s2c: &[],
+            delay_c2s: Duration::from_millis(100),
+            delay_s2c: Duration::from_millis(150),
+        },
+        server_args: &[],
+        client_args: &[],
+        count: "3",
+        bytes: "16",
+        server_duration: "8",
+        client_duration: "5",
+        client_timeout: Duration::from_secs(12),
+    });
+    assert!(r.client_ok, "{} {}", r.client_log, r.client_err);
+    assert!(r.server_ok, "{} {}", r.server_log, r.server_err);
+    assert!(
+        r.client_log.contains("failover_client_ok"),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        !r.server_log.contains("udp_preprogress_expired"),
+        "no pre-auth idle expiry may occur during the delayed handshake: {}",
+        r.server_log
+    );
+    assert!(
+        r.server_log
+            .contains("failover_server_ok session=7001 records=3 application_bytes_total=48"),
+        "{}",
+        r.server_log
+    );
+}
+
+#[test]
+fn reliable_udp_handshake_survives_deterministic_response_drops() {
+    // D082 F1: drop the first two negotiation selections and the first two
+    // Noise responses (s2c ordinals 0, 1, 3, 4). Every retry is still charged
+    // (3 hellos + 3 Noise-first = 6 inputs / 6 responses, inside the UDP
+    // profile's 12/12) and the 450 ms retry cadence keeps the 2000 ms idle
+    // window alive. On the pre-D082 4-packet ticket the fifth charged input
+    // already terminated the ticket mid-handshake.
+    let r = run_failover_over_relay(RelayRun {
+        name: "d082-drop2",
+        fault: UdpRelayFault {
+            seed: 0,
+            loss_percent_c2s: 0,
+            loss_percent_s2c: 0,
+            drop_s2c: &[0, 1, 3, 4],
+            delay_c2s: Duration::ZERO,
+            delay_s2c: Duration::ZERO,
+        },
+        server_args: &[],
+        client_args: &[],
+        count: "3",
+        bytes: "16",
+        server_duration: "8",
+        client_duration: "5",
+        client_timeout: Duration::from_secs(12),
+    });
+    assert!(r.client_ok, "{} {}", r.client_log, r.client_err);
+    assert!(r.server_ok, "{} {}", r.server_log, r.server_err);
+    assert!(
+        r.client_log.contains("failover_client_ok"),
+        "{}",
+        r.client_log
+    );
+    // The dropped selections and Noise responses were retried, not skipped.
+    assert!(
+        r.server_log.contains("\"event\":\"udp_selection_retried\""),
+        "{}",
+        r.server_log
+    );
+    assert!(
+        r.server_log
+            .contains("\"event\":\"udp_noise_response_retried\""),
+        "{}",
+        r.server_log
+    );
+    assert!(
+        !r.server_log.contains("udp_preprogress_expired"),
+        "{}",
+        r.server_log
+    );
+    assert!(
+        r.server_log
+            .contains("failover_server_ok session=7001 records=3 application_bytes_total=48"),
+        "{}",
+        r.server_log
+    );
+}
+
+#[test]
+fn reliable_udp_handshake_survives_lossy_loopback() {
+    // D082 F1: deterministic 20% bidirectional loss across three seeds (11 is
+    // the seed that failed in the reliable-UDP loss probe). Every retry is
+    // charged; the bounded 450 ms / 4000 ms handshake and the 2000 ms UDP
+    // pre-auth idle window keep the ticket alive across lost flights.
+    for seed in [11u64, 12, 7] {
+        let r = run_failover_over_relay(RelayRun {
+            name: &format!("d082-loss20s{seed}"),
+            fault: UdpRelayFault {
+                seed,
+                loss_percent_c2s: 20,
+                loss_percent_s2c: 20,
+                drop_s2c: &[],
+                delay_c2s: Duration::ZERO,
+                delay_s2c: Duration::ZERO,
+            },
+            server_args: &[],
+            client_args: &[],
+            count: "3",
+            bytes: "16",
+            server_duration: "12",
+            client_duration: "6",
+            client_timeout: Duration::from_secs(15),
+        });
+        assert!(
+            r.client_ok,
+            "seed {seed}: {} {}",
+            r.client_log, r.client_err
+        );
+        assert!(
+            r.server_ok,
+            "seed {seed}: {} {}",
+            r.server_log, r.server_err
+        );
+        assert!(
+            r.client_log.contains("failover_client_ok"),
+            "seed {seed}: {}",
+            r.client_log
+        );
+        assert!(
+            !r.server_log.contains("udp_preprogress_expired"),
+            "seed {seed}: {}",
+            r.server_log
+        );
+    }
+}
+
+#[test]
+fn reliable_udp_settlement_pto_recovers_lost_carrier_packet_acks() {
+    // D082 F2: the relay drops server->client post-auth frames #1 and #3 —
+    // the two Carrier packet ACKs (frame #2/#4 are the Session DeliveryAcks,
+    // which still arrive). The initial loop therefore confirms both logical
+    // records and exits, then the settlement wait must wake at the next PTO
+    // deadline, retransmit the still in-flight frames under fresh packet
+    // numbers and settle through the fresh Carrier ACK. Before the settlement
+    // PTO owner existed the loop slept to `settle_deadline` and failed with
+    // `r9_udp_settlement_incomplete`.
+    let r = run_failover_over_relay(RelayRun {
+        name: "d082-ackdrop",
+        fault: UdpRelayFault {
+            seed: 0,
+            loss_percent_c2s: 0,
+            loss_percent_s2c: 0,
+            drop_s2c: &[2, 4],
+            delay_c2s: Duration::ZERO,
+            delay_s2c: Duration::ZERO,
+        },
+        server_args: &[],
+        client_args: &[],
+        count: "3",
+        bytes: "16",
+        server_duration: "8",
+        client_duration: "5",
+        client_timeout: Duration::from_secs(12),
+    });
+    assert!(r.client_ok, "{} {}", r.client_log, r.client_err);
+    assert!(r.server_ok, "{} {}", r.server_log, r.server_err);
+    assert!(
+        r.client_log
+            .contains("\"event\":\"r9_udp_in_flight_settled\""),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains("\"event\":\"r9_udp_pto_fired\""),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log
+            .contains("\"event\":\"r9_udp_retransmit_sent\""),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains(r#""event":"r9_udp_packet_ack_outcomes","seq":0,"applied":2,"rejected":0,"remaining_in_flight":0"#),
+        "{}",
+        r.client_log
+    );
+    // The PTO must fire AFTER the last logical DeliveryAck was validated —
+    // proving this is the settlement-phase owner, not the initial loop.
+    let ack = r
+        .client_log
+        .find(r#""event":"r9_udp_delivery_ack_validated""#)
+        .unwrap_or_else(|| panic!("{}", r.client_log));
+    let pto = r
+        .client_log
+        .find(r#""event":"r9_udp_pto_fired""#)
+        .unwrap_or_else(|| panic!("{}", r.client_log));
+    assert!(
+        ack < pto,
+        "settlement PTO must fire after the logical confirmations: {}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains(r#""classification":"A""#),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log
+            .contains("failover_client_ok session=7001 count=3 application_bytes_total=48"),
+        "{}",
+        r.client_log
+    );
+}
+
+#[test]
+fn reliable_udp_incomplete_settlement_fails_over_under_ahf() {
+    // D082 F3: --suppress-r9-ack withholds every Carrier packet ACK while the
+    // Session DeliveryAcks still flow, so the two reliable-owned records are
+    // logically confirmed but never carrier-settled. Without failover that is
+    // terminal (reliable_udp_incomplete_settlement_fails_not_settled). Under
+    // --automatic-health-failover the incomplete settlement is a typed
+    // transition instead: the health windows drive a warm promotion and the
+    // ordinary replay set (the one uncertain record, count - 2) rides TCP; no
+    // record is lost, and the summary classification stays A.
+    let r = run_failover_over_relay(RelayRun {
+        name: "d082-ahf-incomplete",
+        fault: UdpRelayFault {
+            seed: 0,
+            loss_percent_c2s: 0,
+            loss_percent_s2c: 0,
+            drop_s2c: &[],
+            delay_c2s: Duration::ZERO,
+            delay_s2c: Duration::ZERO,
+        },
+        server_args: &["--suppress-r9-ack"],
+        client_args: &["--automatic-health-failover"],
+        count: "3",
+        bytes: "16",
+        server_duration: "15",
+        client_duration: "4",
+        client_timeout: Duration::from_secs(20),
+    });
+    assert!(r.client_ok, "{} {}", r.client_log, r.client_err);
+    assert!(r.server_ok, "{} {}", r.server_log, r.server_err);
+    assert!(
+        r.client_log
+            .contains("\"event\":\"r9_udp_settlement_incomplete\""),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        !r.client_log
+            .contains("\"event\":\"r9_udp_in_flight_settled\""),
+        "{}",
+        r.client_log
+    );
+    assert_eq!(
+        r.client_log
+            .matches("\"event\":\"udp_health_event\"")
+            .count(),
+        3,
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains("\"state\":\"failed\""),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log
+            .contains("carrier_event name=udp_health_failed"),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains("\"event\":\"failover_timing\""),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains("\"fallback_class\":\"warm\""),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log
+            .contains("\"promotion_gate\":\"warm_authenticated_resume\""),
+        "{}",
+        r.client_log
+    );
+    let replay_offsets: Vec<&str> = r
+        .client_log
+        .lines()
+        .filter(|l| l.contains("\"event\":\"tcp_delivery_ack_validated\""))
+        .map(|l| {
+            l.split("\"offset\":")
+                .nth(1)
+                .and_then(|rest| rest.split(['}', ' ']).next())
+                .unwrap_or("?")
+        })
+        .collect();
+    assert_eq!(
+        replay_offsets,
+        ["32"],
+        "exactly the count - 2 ordinary uncertain record replays: {}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains(r#""udp_confirmed_records":2,"udp_confirmed_bytes":32,"uncertain_records":1,"uncertain_bytes":16,"replayed_records":1,"replayed_bytes":16,"confirmed_records":3,"confirmed_bytes":48,"duplicate_records":0,"duplicate_bytes":0,"lost_records":0,"lost_bytes":0,"conflicting_records":0,"conflicting_bytes":0"#),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.client_log.contains(r#""classification":"A""#),
+        "{}",
+        r.client_log
+    );
+    assert!(
+        r.server_log
+            .contains("failover_server_ok session=7001 records=3 application_bytes_total=48"),
+        "{}",
+        r.server_log
+    );
 }

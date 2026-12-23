@@ -268,6 +268,100 @@ fn due_pto_probe(
     }
     Some((deadline, rt.pto_probe()))
 }
+/// D082/F2: one shared initial-phase / settlement-phase PTO firing.
+///
+/// Emits `r9_udp_pto_fired` exactly once (`seq` 0, `deadline_us` /
+/// `fired_at_us` / `pto_count` unchanged), then for every due probe frame
+/// binds the still-owned record from `records` by stable FrameId (Session byte
+/// offset) AND payload length, looks up the original packet number in
+/// `initial_reliable_pns`, re-seals a fresh packet number, admits it under
+/// congestion (exact wire bytes), sends it (a failed send abandons Recovery
+/// ownership and emits no positive evidence) and only then emits
+/// `r9_udp_retransmit_sent`.
+///
+/// The initial loop passes its still-outstanding records; the settlement loop
+/// has already drained `outstanding` (M-R9-008) and passes the full `records`
+/// slice — a probe only exists for a reliable-owned in-flight frame, so the
+/// offset + length match binds exactly that record and skips everything else.
+#[allow(clippy::too_many_arguments)]
+fn r9_udp_fire_pto(
+    args: &[String],
+    rt: &mut neko_carrier::ReliableUdpRuntime,
+    socket: &UdpSocket,
+    target: SocketAddr,
+    session: &mut neko_crypto::SecureSession,
+    records: &[OutboundRecord],
+    initial_reliable_pns: &[(u64, u64)],
+    recovery_epoch: Instant,
+) {
+    let now_us = recovery_epoch.elapsed().as_micros() as u64;
+    let Some((pto_deadline, probes)) = due_pto_probe(rt, now_us) else {
+        return;
+    };
+    emit_diagnostic(
+        args,
+        "client",
+        "r9_udp_pto_fired",
+        0,
+        &format!(
+            ",\"deadline_us\":{},\"fired_at_us\":{},\"pto_count\":{}",
+            pto_deadline,
+            now_us,
+            rt.recovery_engine().pto_count
+        ),
+    );
+    for (frame, plaintext) in probes {
+        let Some(rec) = records
+            .iter()
+            .find(|r| r.offset == frame.0 && r.data.len() == plaintext.len())
+        else {
+            continue;
+        };
+        let Some(&(_, original_pn)) = initial_reliable_pns
+            .iter()
+            .find(|(offset, _)| *offset == rec.offset)
+        else {
+            continue;
+        };
+        let Ok(re_msg) = (ProcessMessage::Data {
+            session: SessionId(7001),
+            record: OutboundRecord {
+                stream: rec.stream,
+                offset: rec.offset,
+                data: plaintext,
+            },
+        })
+        .encode() else {
+            continue;
+        };
+        let Ok(re_sealed) = session.seal_unreliable(&re_msg) else {
+            continue;
+        };
+        let rpn = u64::from_be_bytes(re_sealed[..8].try_into().unwrap_or([0u8; 8]));
+        // H-R9-041: congestion admission on exact encoded wire bytes, before
+        // Recovery ownership commit.
+        if !admit_retransmit(rt, rpn, now_us, &re_sealed, frame) {
+            continue;
+        }
+        // H-R9-051: socket send is part of the transaction — a failed send
+        // rolls back Recovery ownership and must not emit positive
+        // retransmit evidence.
+        if socket.send_to(&re_sealed, target).is_err() {
+            let _ = rt.abandon_retransmit(rpn);
+            continue;
+        }
+        emit_diagnostic(
+            args,
+            "client",
+            "r9_udp_retransmit_sent",
+            0,
+            &format!(
+                ",\"packet_number\":{},\"original_packet_number\":{},\"frame\":{}",
+                rpn, original_pn, frame.0
+            ),
+        );
+    }
+}
 fn emit_diagnostic(args: &[String], role: &str, event: &str, seq: usize, fields: &str) {
     if diagnostic_mode(args) {
         println!(
@@ -2102,6 +2196,23 @@ fn failover_server(args: &[String]) {
     let started = Instant::now();
     let experiment_deadline = started + duration;
     let mut preauth = preauth::ListenerAdmission::new();
+    // D082 test-only seam: the UDP carrier profile's pre-auth idle window
+    // (default 2000 ms) is lowered for the pre-progress expiry regressions.
+    // Both the pending-negotiation ticket and the retained post-auth (secure)
+    // ticket are the same `ProcessPreauthState`, so one override covers both.
+    // Bounded 1..=5000 ms; omitted, the D082 UDP profile applies unchanged.
+    if let Some(idle_ms) = args
+        .windows(2)
+        .find(|w| w[0] == "--test-udp-preauth-idle-ms")
+        .map(|w| {
+            w[1].parse::<u64>()
+                .unwrap_or_else(|_| fail("invalid UDP pre-auth idle override"))
+        })
+    {
+        if preauth.set_udp_idle_timeout_ms(idle_ms).is_err() {
+            fail("UDP pre-auth idle override outside 1-5000 ms");
+        }
+    }
     let mut buf = [0u8; 65536];
     // Explicitly opt-in, bounded application-level fault seam. Production and
     // ordinary controlled-stop runs never cease replies.
@@ -2231,7 +2342,13 @@ fn failover_server(args: &[String]) {
                     // Charge this received datagram exactly once before any
                     // duplicate/Noise classification. The conservative work
                     // ceiling covers both paths; the packet is not charged
-                    // again below.
+                    // again below. D082 keeps this order: a byte-identical
+                    // hello or Noise-first retry is charged as one input (and
+                    // one response when answered) like any other arrival — the
+                    // duplicate check below only skips classification/crypto
+                    // work, it never refunds or bypasses the budget. The
+                    // workload stays bounded by the per-ticket UDP profile
+                    // (`PreauthLimits::UDP_RETRY` 12/12).
                     if preauth
                         .charge_input(&mut pending_state.admission, n, 4096)
                         .is_err()
@@ -2464,6 +2581,14 @@ fn failover_server(args: &[String]) {
                     );
                     continue;
                 }
+                // D082: the retained owner stays charged per datagram (the
+                // `charge_input` above and the `charge_response` below). A
+                // byte-identical retry of the accepted Noise-first only skips
+                // the DH work: `pending -> secure` and `handshake_cache` are
+                // committed in the same iteration, so a retried Noise-first
+                // never re-enters the pending branch and never redoes
+                // `receive_first`. The response is still charged and bounded
+                // by the UDP profile (12 per source per ticket lifetime).
                 let cached_retry = handshake_cache
                     .as_ref()
                     .is_some_and(|(first, _)| buf[..n] == first[..]);
@@ -3608,6 +3733,163 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
+/// D082: bounded client-side UDP failover handshake.
+///
+/// The client resends the current flight (negotiation hello, then the Noise
+/// first message) every [`UDP_HANDSHAKE_RETRY`] (450 ms, constant — not a
+/// growing backoff), and the whole negotiation + Noise exchange shares one
+/// [`UDP_HANDSHAKE_DEADLINE`] (4000 ms, from before the first hello send).
+/// 450 ms keeps four consecutive lost flights (4 × 450 = 1800 ms) inside the
+/// D082 UDP pre-auth idle window (2000 ms); 4000 ms admits at most nine
+/// flights (0, 450, …, 3600 ms), inside the 12-flight UDP per-ticket
+/// pre-auth ceiling (`PreauthLimits::UDP_RETRY`).
+///
+/// The Noise receive loop pre-filters frames: a late retransmitted
+/// negotiation selection (byte-identical to the accepted response) is
+/// skipped, and every other frame is offered to
+/// `InitiatorHandshake::try_finish`. snow 0.10 restores the symmetric-state
+/// checkpoint when `read_message` fails, so a rejected frame leaves the
+/// Noise_IK initiator (whose msg2 re-runs `E`/`EE`/`SE` on every attempt)
+/// reusable; rejection is ignored and the loop keeps waiting for the real
+/// response instead of failing the handshake.
+const UDP_HANDSHAKE_RETRY: Duration = Duration::from_millis(450);
+const UDP_HANDSHAKE_DEADLINE: Duration = Duration::from_millis(4000);
+
+struct UdpClientHandshake {
+    negotiation_hello: Vec<u8>,
+    negotiation_response: Vec<u8>,
+    noise_response: Vec<u8>,
+    session: neko_crypto::SecureSession,
+}
+
+/// One bounded recv wait on `socket` until `until`. A frame from any other
+/// peer is ignored; a timeout (or reaching `until`) returns `Ok(None)`.
+fn udp_handshake_recv_until(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+    target: SocketAddr,
+    until: Instant,
+) -> Result<Option<usize>, &'static str> {
+    loop {
+        let now = Instant::now();
+        if now >= until {
+            return Ok(None);
+        }
+        socket
+            .set_read_timeout(Some(until - now))
+            .map_err(|_| "UDP handshake receive failed")?;
+        match socket.recv_from(buf) {
+            Ok((n, peer)) if peer == target => return Ok(Some(n)),
+            Ok(_) => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Ok(None);
+            }
+            Err(_) => return Err("UDP handshake receive failed"),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn udp_client_handshake(
+    args: &[String],
+    socket: &UdpSocket,
+    target: SocketAddr,
+    id: &LocalIdentity,
+    server_key: &[u8],
+    deadline: Instant,
+    mut diag: Option<&mut HandshakeDiagnostics>,
+) -> Result<UdpClientHandshake, &'static str> {
+    let mut buf = [0u8; 65536];
+    let mut negotiation = VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS)
+        .map_err(|_| "UDP negotiation setup failed")?;
+    let negotiation_hello = negotiation.client_hello().map_err(|_| "UDP hello failed")?;
+    // Phase 1 — bounded negotiation: resend the hello every 450 ms until the
+    // first peer frame arrives (accepted or rejected by the negotiator below).
+    let negotiation_response = loop {
+        if Instant::now() >= deadline {
+            return Err("UDP handshake timeout");
+        }
+        if let Some(diag) = diag.as_deref_mut() {
+            diag.event(args, "client_send");
+        }
+        socket
+            .send_to(&negotiation_hello, target)
+            .map_err(|_| "UDP send failed")?;
+        if let Some(diag) = diag.as_deref_mut() {
+            diag.event(args, "client_hello_sent");
+        }
+        emit_diagnostic(args, "client", "udp_hello_sent", 0, "");
+        let until = (Instant::now() + UDP_HANDSHAKE_RETRY).min(deadline);
+        if let Some(n) = udp_handshake_recv_until(socket, &mut buf, target, until)? {
+            if let Some(diag) = diag.as_deref_mut() {
+                diag.event(args, "client_recv");
+            }
+            break buf[..n].to_vec();
+        }
+    };
+    negotiation
+        .client_accept_response(&negotiation_response)
+        .map_err(|_| "UDP negotiation rejected")?;
+    let binding = negotiation
+        .authenticated_binding()
+        .map_err(|_| "UDP negotiation binding failed")?;
+    let mut hs = InitiatorHandshake::new_with_prologue_binding(
+        id,
+        server_key,
+        b"failover",
+        DOMAIN,
+        binding.as_bytes(),
+    )
+    .map_err(|_| "UDP handshake setup failed")?;
+    let first = hs
+        .first_message()
+        .map_err(|_| "UDP handshake first message failed")?;
+    // Phase 2 — bounded Noise_IK: resend the first message every 450 ms and
+    // keep the initiator state alive across rejected frames.
+    loop {
+        if Instant::now() >= deadline {
+            return Err("UDP Noise timeout");
+        }
+        socket
+            .send_to(&first, target)
+            .map_err(|_| "UDP send failed")?;
+        let until = (Instant::now() + UDP_HANDSHAKE_RETRY).min(deadline);
+        loop {
+            let Some(n) = udp_handshake_recv_until(socket, &mut buf, target, until)? else {
+                break;
+            };
+            let frame = &buf[..n];
+            if frame == negotiation_response.as_slice() {
+                emit_diagnostic(
+                    args,
+                    "client",
+                    "udp_noise_response_ignored",
+                    0,
+                    ",\"reason\":\"late_negotiation_response\"",
+                );
+                continue;
+            }
+            match hs.try_finish(frame, context(1)) {
+                Ok(session) => {
+                    return Ok(UdpClientHandshake {
+                        negotiation_hello,
+                        negotiation_response,
+                        noise_response: frame.to_vec(),
+                        session,
+                    });
+                }
+                Err(_) => emit_diagnostic(
+                    args,
+                    "client",
+                    "udp_noise_response_ignored",
+                    0,
+                    ",\"reason\":\"not_noise_response\"",
+                ),
+            }
+        }
+    }
+}
+
 /// A server whose pre-progress pre-auth admission expired retires the UDP
 /// secure session together with its ResumeGuard (`udp_preprogress_expired`),
 /// so a later TCP resume gets no answer at all. The pinned contract is that
@@ -3631,58 +3913,26 @@ fn fresh_udp_handshake_recovery(
     count: usize,
     budget: Duration,
 ) -> Result<usize, &'static str> {
-    let deadline = Instant::now() + budget;
-    let exchange = |request: &[u8], limit: usize| -> Result<Vec<u8>, &'static str> {
-        let mut buf = [0u8; 65536];
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err("fresh handshake deadline elapsed");
-            }
-            socket
-                .send_to(request, target)
-                .map_err(|_| "fresh handshake send failed")?;
-            socket
-                .set_read_timeout(Some((deadline - now).min(Duration::from_millis(100))))
-                .map_err(|_| "fresh handshake receive failed")?;
-            match socket.recv_from(&mut buf) {
-                Ok((n, peer)) if peer == target && n <= limit => return Ok(buf[..n].to_vec()),
-                Ok(_) => continue,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue;
-                }
-                Err(_) => return Err("fresh handshake receive failed"),
-            }
-        }
-    };
-    let mut negotiation = VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS)
-        .map_err(|_| "fresh negotiation setup failed")?;
-    let hello = negotiation
-        .client_hello()
-        .map_err(|_| "fresh negotiation hello failed")?;
+    // D082: the shared bounded handshake helper; the remaining operation
+    // budget the caller passed in caps the helper's own 4000 ms deadline, so
+    // a short `--duration` is never overrun by the fixed handshake budget.
+    let now = Instant::now();
+    let deadline = (now + UDP_HANDSHAKE_DEADLINE).min(now + budget);
     emit_diagnostic(args, "client", "fresh_handshake_started", 0, "");
-    let selection = exchange(&hello, MAX_NEGOTIATION_FRAME)?;
-    negotiation
-        .client_accept_response(&selection)
-        .map_err(|_| "fresh negotiation rejected")?;
-    let binding = negotiation
-        .authenticated_binding()
-        .map_err(|_| "fresh negotiation binding failed")?;
-    let mut hs = InitiatorHandshake::new_with_prologue_binding(
-        id,
-        server_key,
-        b"failover",
-        DOMAIN,
-        binding.as_bytes(),
-    )
-    .map_err(|_| "fresh handshake setup failed")?;
-    let first = hs
-        .first_message()
-        .map_err(|_| "fresh handshake first message failed")?;
-    let response = exchange(&first, 1024)?;
-    let mut us = hs
-        .finish(&response, context(1))
-        .map_err(|_| "fresh handshake authentication failed")?;
+    let UdpClientHandshake {
+        negotiation_response: selection,
+        noise_response: response,
+        session: mut us,
+        ..
+    } = udp_client_handshake(args, socket, target, id, server_key, deadline, None).map_err(
+        |reason| match reason {
+            "UDP handshake timeout" | "UDP Noise timeout" => "fresh handshake deadline elapsed",
+            "UDP send failed" => "fresh handshake send failed",
+            "UDP handshake receive failed" => "fresh handshake receive failed",
+            "UDP negotiation rejected" => "fresh negotiation rejected",
+            other => other,
+        },
+    )?;
     emit_diagnostic(args, "client", "udp_fresh_authenticated", 0, "");
     let watermark = delivery.confirmed_watermark(StreamId(1));
     let pending: Vec<OutboundRecord> = records
@@ -3891,9 +4141,6 @@ fn failover_client(args: &[String]) {
         "--identity",
         Some("neko-client.identity"),
     )));
-    let mut negotiation =
-        VersionNegotiator::new(NegotiationRole::Client, SUPPORTED_VERSIONS).unwrap();
-    let negotiation_hello = negotiation.client_hello().unwrap();
     let u = bind_udp_for_peer(target);
     diag.event(args, "socket_bind");
     u.set_read_timeout(Some(Duration::from_millis(100)))
@@ -3914,75 +4161,28 @@ fn failover_client(args: &[String]) {
             secs
         ),
     );
-    let mut selection = None;
-    for _ in 0..20 {
-        diag.event(args, "client_send");
-        u.send_to(&negotiation_hello, target)
-            .unwrap_or_else(|_| fail("UDP send failed"));
-        diag.event(args, "client_hello_sent");
-        emit_diagnostic(args, "client", "udp_hello_sent", 0, "");
-        match u.recv_from(&mut buf) {
-            Ok((n, peer)) if peer == target => {
-                diag.event(args, "client_recv");
-                selection = Some(n);
-                break;
-            }
-            Ok(_) => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => fail("UDP handshake receive failed"),
-        }
-    }
-    let n = selection.unwrap_or_else(|| {
-        diag.timeout(args);
-        fail("UDP handshake timeout")
-    });
-    let negotiation_response = buf[..n].to_vec();
-    negotiation
-        .client_accept_response(&negotiation_response)
-        .unwrap_or_else(|_| fail("UDP negotiation rejected"));
-    let binding = negotiation.authenticated_binding().unwrap();
-    let mut hs = InitiatorHandshake::new_with_prologue_binding(
+    // D082: bounded shared client handshake (450 ms constant retry, 4000 ms
+    // deadline, pre-filtered Noise receive over a reusable initiator state).
+    let UdpClientHandshake {
+        negotiation_hello,
+        negotiation_response,
+        noise_response,
+        session: mut us,
+    } = udp_client_handshake(
+        args,
+        &u,
+        target,
         &id,
         &sk,
-        b"failover",
-        DOMAIN,
-        binding.as_bytes(),
+        Instant::now() + UDP_HANDSHAKE_DEADLINE,
+        Some(&mut diag),
     )
-    .unwrap();
-    let first = hs.first_message().unwrap();
-    let mut response = None;
-    for _ in 0..20 {
-        u.send_to(&first, target)
-            .unwrap_or_else(|_| fail("UDP send failed"));
-        match u.recv_from(&mut buf) {
-            Ok((n, peer)) if peer == target => {
-                response = Some(n);
-                break;
-            }
-            Ok(_) => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => fail("UDP Noise receive failed"),
+    .unwrap_or_else(|reason| {
+        if reason == "UDP handshake timeout" {
+            diag.timeout(args);
         }
-    }
-    let n = response.unwrap_or_else(|| fail("UDP Noise timeout"));
-    let noise_response = buf[..n].to_vec();
-    let mut us = hs
-        .finish(&noise_response, context(1))
-        .unwrap_or_else(|_| fail("UDP authentication failed"));
+        fail(reason)
+    });
     let payload = vec![b'x'; bytes];
     let mut delivery =
         SessionRuntime::new(SessionId(7001), runtime_limits(bytes, count), 0).unwrap();
@@ -4222,78 +4422,16 @@ fn failover_client(args: &[String]) {
                 if reliable_udp && Instant::now() < application_deadline =>
             {
                 if let Some(rt) = rt.as_mut() {
-                    let now_us = recovery_epoch.elapsed().as_micros() as u64;
-                    if let Some((pto_deadline, probes)) = due_pto_probe(rt, now_us) {
-                        emit_diagnostic(
-                            args,
-                            "client",
-                            "r9_udp_pto_fired",
-                            0,
-                            &format!(
-                                ",\"deadline_us\":{},\"fired_at_us\":{},\"pto_count\":{}",
-                                pto_deadline,
-                                now_us,
-                                rt.recovery_engine().pto_count
-                            ),
-                        );
-                        for (frame, plaintext) in probes {
-                            // Bind the probe to the still-outstanding logical
-                            // record by stable FrameId (Session byte offset)
-                            // AND payload length. A frame already consumed by a
-                            // DeliveryAck (or one whose record is no longer
-                            // outstanding) is skipped — never guessed by
-                            // position, never unwrapped.
-                            let Some(rec) = outstanding
-                                .iter()
-                                .find(|r| r.offset == frame.0 && r.data.len() == plaintext.len())
-                            else {
-                                continue;
-                            };
-                            let Some(&(_, original_pn)) = initial_reliable_pns
-                                .iter()
-                                .find(|(offset, _)| *offset == rec.offset)
-                            else {
-                                continue;
-                            };
-                            let re_msg = ProcessMessage::Data {
-                                session: SessionId(7001),
-                                record: OutboundRecord {
-                                    stream: rec.stream,
-                                    offset: rec.offset,
-                                    data: plaintext,
-                                },
-                            }
-                            .encode();
-                            let Ok(re_msg) = re_msg else { continue };
-                            let Ok(re_sealed) = us.seal_unreliable(&re_msg) else {
-                                continue;
-                            };
-                            let rpn =
-                                u64::from_be_bytes(re_sealed[..8].try_into().unwrap_or([0u8; 8]));
-                            // H-R9-041: congestion admission on exact encoded
-                            // wire bytes, before Recovery ownership commit.
-                            if !admit_retransmit(rt, rpn, now_us, &re_sealed, frame) {
-                                continue;
-                            }
-                            // H-R9-051: socket send is part of the transaction —
-                            // a failed send rolls back Recovery ownership and
-                            // must not emit positive retransmit evidence.
-                            if u.send_to(&re_sealed, target).is_err() {
-                                let _ = rt.abandon_retransmit(rpn);
-                                continue;
-                            }
-                            emit_diagnostic(
-                                args,
-                                "client",
-                                "r9_udp_retransmit_sent",
-                                0,
-                                &format!(
-                                    ",\"packet_number\":{},\"original_packet_number\":{},\"frame\":{}",
-                                    rpn, original_pn, frame.0
-                                ),
-                            );
-                        }
-                    }
+                    r9_udp_fire_pto(
+                        args,
+                        rt,
+                        &u,
+                        target,
+                        &mut us,
+                        &outstanding,
+                        &initial_reliable_pns,
+                        recovery_epoch,
+                    );
                 }
                 continue;
             }
@@ -4468,6 +4606,17 @@ fn failover_client(args: &[String]) {
         // own receive owner and must not have its ACKs consumed here.
         let mut drained_after_zero = migration_back;
         while (rt.in_flight() > 0 || !drained_after_zero) && Instant::now() < settle_deadline {
+            // D082/F2: the settlement wait uses the same PTO clamp template as
+            // the initial loop — wake at the next PTO deadline so a lost
+            // Carrier packet ACK is retransmitted under a fresh packet number
+            // instead of sleeping until `settle_deadline`. With nothing in
+            // flight `next_pto_deadline_us` is None and the clamp falls back
+            // to `settle_deadline` unchanged (H-R9-034 final drain intact).
+            let wait_deadline = rt
+                .recovery_engine()
+                .next_pto_deadline_us(1_000, 0)
+                .map(|pto_us| settle_deadline.min(recovery_epoch + Duration::from_micros(pto_us)))
+                .unwrap_or(settle_deadline);
             match recv_udp_delivery_ack(
                 &u,
                 target,
@@ -4475,7 +4624,7 @@ fn failover_client(args: &[String]) {
                 &mut outstanding,
                 &negotiation_response,
                 &noise_response,
-                settle_deadline,
+                wait_deadline,
                 &mut admission_diagnostic,
                 Some(rt),
                 &mut malformed,
@@ -4498,7 +4647,27 @@ fn failover_client(args: &[String]) {
                     }
                 }
                 Ok(UdpAcknowledgement::Session { .. }) => {}
-                Err(_) => break, // timeout or bounded malformed bound hit
+                // D082/F2: only the clamped PTO wakeup (a timeout strictly
+                // before the application settle deadline) fires the shared
+                // PTO/retransmit helper. Every other error — including the
+                // final timeout at `settle_deadline` — keeps the original
+                // break.
+                Err("UDP delivery acknowledgement timeout") if Instant::now() < settle_deadline => {
+                    // M-R9-008 leaves `outstanding` empty at settlement; the
+                    // helper binds probes to the reliable-owned records by
+                    // FrameId offset + payload length.
+                    r9_udp_fire_pto(
+                        args,
+                        rt,
+                        &u,
+                        target,
+                        &mut us,
+                        &records,
+                        &initial_reliable_pns,
+                        recovery_epoch,
+                    );
+                }
+                Err(_) => break, // bounded malformed bound hit (or final timeout)
             }
             if rt.in_flight() == 0 {
                 drained_after_zero = true;
@@ -4516,10 +4685,20 @@ fn failover_client(args: &[String]) {
                 rt.in_flight()
             ),
         );
-        // H-R9-010: only emit the settled marker when in-flight is actually
-        // zero. An incomplete settlement is a typed terminal negative — emit
-        // it and FAIL the operation so downstream health/failover never
-        // consumes a false settlement premise.
+        // H-R9-010 (D082/F3): only emit the settled marker when in-flight is
+        // actually zero. An incomplete settlement is a typed negative — emit
+        // `r9_udp_settlement_incomplete` either way. WITHOUT
+        // `--automatic-health-failover` it stays terminal and FAILS the
+        // operation (fail-closed: nothing downstream may consume an unsettled
+        // premise). UNDER `--automatic-health-failover` it is not terminal:
+        // the still-unconfirmed reliable-owned records join the same
+        // `unacked_retained_records` set the ack-deadline continuation fills,
+        // so the existing health-window -> warm/cold promotion ->
+        // `track_uncertain` -> TCP replay path (R-MBOX-ROOTLESS-LOSS) takes
+        // over. That is safe because every retained record is tracked as
+        // uncertain, never as settled, and the server's SessionRuntime
+        // exact-duplicate dedup single-counts a record the client actually
+        // delivered over UDP before the blackhole.
         if rt.in_flight() == 0 {
             emit_diagnostic(
                 args,
@@ -4536,7 +4715,33 @@ fn failover_client(args: &[String]) {
                 0,
                 &format!(",\"remaining_in_flight\":{}", rt.in_flight()),
             );
-            fail("r9 reliable-UDP settlement incomplete");
+            if !automatic_health_failover {
+                fail("r9 reliable-UDP settlement incomplete");
+            }
+            // `outstanding` is empty at settlement (M-R9-008 invariant checked
+            // above), so the reliable-owned records are recovered from
+            // `records`: under --reliable-udp records[0..2] are the two
+            // reliable-owned initial records. At this point the Session
+            // confirmed watermark is the exact ledger of logical
+            // confirmations (pending_acks is empty), so
+            // `offset >= watermark` selects exactly the unconfirmed records —
+            // equivalent to the `confirmed_acks` witness here. Dedupe by
+            // (stream, offset): the ack-deadline arm may already have retained
+            // some of them, and each record must be tracked exactly once.
+            let watermark = delivery.confirmed_watermark(StreamId(1));
+            for record in records
+                .iter()
+                .take(2)
+                .filter(|record| record.offset >= watermark)
+            {
+                if unacked_retained_records.iter().any(|existing| {
+                    existing.stream == record.stream && existing.offset == record.offset
+                }) {
+                    continue;
+                }
+                unacked_retained_records.push(record.clone());
+            }
+            unacked_retained_records.sort_by_key(|record| record.offset);
         }
     }
     let health_limits = HealthLimits {

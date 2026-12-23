@@ -1,7 +1,8 @@
 use crate::framed::{FrameRead, FrameStage, FramedReader};
 use neko_crypto::{
-    PreauthBudget, PreauthInputRecord, PreauthInputRecordPermit, PreauthLimits, PreauthQueuePermit,
-    PreauthResponsePermit, PreauthStateId, ProcessPreauthAdmission, ProcessPreauthLimits,
+    PreauthBudget, PreauthCarrierProfile, PreauthInputRecord, PreauthInputRecordPermit,
+    PreauthLimits, PreauthQueuePermit, PreauthResponsePermit, PreauthStateId,
+    ProcessPreauthAdmission, ProcessPreauthLimits,
 };
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -18,6 +19,9 @@ pub(crate) enum CarrierKind {
 pub(crate) struct ListenerAdmission {
     started: Instant,
     process: ProcessPreauthAdmission,
+    /// Test-only override for the UDP carrier idle window
+    /// (`--test-udp-preauth-idle-ms`); `None` keeps the D082 UDP profile.
+    udp_idle_timeout_ms: Option<u64>,
 }
 
 pub(crate) struct AdmissionTicket {
@@ -215,6 +219,29 @@ impl ListenerAdmission {
             started: Instant::now(),
             process: ProcessPreauthAdmission::new(ProcessPreauthLimits::default(), 0)
                 .expect("default pre-auth limits are valid"),
+            udp_idle_timeout_ms: None,
+        }
+    }
+
+    /// Test-only seam (`--test-udp-preauth-idle-ms`, bounded 1..=5000): sets
+    /// the idle window of every UDP ticket admitted afterwards. Pending and
+    /// post-auth (retained secure) tickets are the same `ProcessPreauthState`,
+    /// so the override covers both. Default: `None` (D082 UDP profile 2000 ms).
+    pub(crate) fn set_udp_idle_timeout_ms(&mut self, idle_timeout_ms: u64) -> Result<(), ()> {
+        if idle_timeout_ms == 0 || idle_timeout_ms > PreauthCarrierProfile::UDP.max_lifetime_ms {
+            return Err(());
+        }
+        self.udp_idle_timeout_ms = Some(idle_timeout_ms);
+        Ok(())
+    }
+
+    fn udp_profile(&self) -> PreauthCarrierProfile {
+        match self.udp_idle_timeout_ms {
+            Some(idle_timeout_ms) => PreauthCarrierProfile {
+                idle_timeout_ms,
+                ..PreauthCarrierProfile::UDP
+            },
+            None => PreauthCarrierProfile::UDP,
         }
     }
 
@@ -244,11 +271,35 @@ impl ListenerAdmission {
     ) -> Result<AdmissionTicket, ()> {
         let _ = self.expire();
         let now = self.now_ms();
-        let id = self
-            .process
-            .admit_state(&source_key(carrier, peer), RESERVED_STATE_BYTES, now)
-            .map_err(|_| ())?;
-        let budget = match PreauthBudget::new(PreauthLimits::default()) {
+        let source = source_key(carrier, peer);
+        // D082: the UDP carrier uses its own per-carrier pre-auth profile
+        // (both the per-ticket packet ceilings — 12 in / 12 out — and the
+        // per-state idle/lifetime + per-source response-packet profile);
+        // every other carrier keeps `PreauthLimits::default()` and the
+        // process-default state profile. Global window ceilings are shared
+        // and unchanged.
+        let (id, limits) = match carrier {
+            CarrierKind::Udp => {
+                let id = self
+                    .process
+                    .admit_state_with_profile(
+                        &source,
+                        RESERVED_STATE_BYTES,
+                        now,
+                        self.udp_profile(),
+                    )
+                    .map_err(|_| ())?;
+                (id, PreauthLimits::UDP_RETRY)
+            }
+            CarrierKind::Tcp => {
+                let id = self
+                    .process
+                    .admit_state(&source, RESERVED_STATE_BYTES, now)
+                    .map_err(|_| ())?;
+                (id, PreauthLimits::default())
+            }
+        };
+        let budget = match PreauthBudget::new(limits) {
             Ok(budget) => budget,
             Err(_) => {
                 let _ = self.process.release(id);
@@ -672,9 +723,11 @@ mod tests {
         let permit = admission.charge_response(&mut ticket, 64).unwrap();
         admission.suppress_charged_response(permit).unwrap();
 
-        // Three non-matching post-Noise datagrams consume the same retained
-        // owner's remaining input/work packet budget before classification.
-        for _ in 0..3 {
+        // D082: the UDP carrier profile allows 12 input packets per ticket.
+        // Eleven non-matching post-Noise datagrams consume the same retained
+        // owner's remaining input budget before classification; the 13th
+        // input packet (1 cached + 11 non-matching + 1) is refused.
+        for _ in 0..11 {
             admission.charge_input(&mut ticket, 64, 16).unwrap();
         }
         assert!(admission.charge_input(&mut ticket, 1, 1).is_err());
@@ -847,7 +900,7 @@ mod tests {
         let mut admission = ListenerAdmission::new();
         let peer: SocketAddr = "127.0.0.1:40101".parse().unwrap();
         let mut ticket = admission.admit_carrier(CarrierKind::Udp, peer).unwrap();
-        for _ in 0..4 {
+        for _ in 0..12 {
             admission.charge_input(&mut ticket, 64, 64).unwrap();
         }
         assert!(admission.charge_input(&mut ticket, 64, 64).is_err());
@@ -1116,5 +1169,89 @@ mod tests {
         );
         let _ = admission.process.abandon_response(permit);
         admission.release(ticket);
+    }
+
+    /// D082: UDP admits its per-carrier retry profile (12 in / 12 out), TCP
+    /// keeps the 4 / 4 default; the test-only idle seam is bounded to the UDP
+    /// lifetime ceiling (1..=5000) and defaults to off.
+    #[test]
+    fn udp_carrier_profile_packet_ceilings_and_tcp_default() {
+        let mut admission = ListenerAdmission::new();
+        let udp_peer: SocketAddr = "127.0.0.1:40092".parse().unwrap();
+        let tcp_peer: SocketAddr = "127.0.0.1:40093".parse().unwrap();
+        let mut udp_ticket = admission.admit_carrier(CarrierKind::Udp, udp_peer).unwrap();
+        for _ in 0..12 {
+            admission.charge_input(&mut udp_ticket, 6, 6).unwrap();
+            let permit = admission.charge_response(&mut udp_ticket, 6).unwrap();
+            admission.suppress_charged_response(permit).unwrap();
+        }
+        // 13th input and 13th response are refused (boundary: 12 accepted).
+        assert!(admission.charge_input(&mut udp_ticket, 6, 6).is_err());
+        admission.release(udp_ticket);
+
+        let mut tcp_ticket = admission.admit_carrier(CarrierKind::Tcp, tcp_peer).unwrap();
+        for _ in 0..4 {
+            admission.charge_input(&mut tcp_ticket, 6, 6).unwrap();
+            let permit = admission.charge_response(&mut tcp_ticket, 6).unwrap();
+            admission.suppress_charged_response(permit).unwrap();
+        }
+        assert!(admission.charge_input(&mut tcp_ticket, 6, 6).is_err());
+        admission.release(tcp_ticket);
+
+        // Input and response packet ceilings are independent boundary checks:
+        // 12 accepted inputs, then 12 accepted responses, and the 13th of
+        // either kind is refused.
+        let mut response_ticket = admission
+            .admit_carrier(CarrierKind::Udp, "127.0.0.1:40094".parse().unwrap())
+            .unwrap();
+        for _ in 0..12 {
+            admission.charge_input(&mut response_ticket, 6, 6).unwrap();
+        }
+        for _ in 0..12 {
+            let permit = admission.charge_response(&mut response_ticket, 6).unwrap();
+            admission.suppress_charged_response(permit).unwrap();
+        }
+        assert!(admission.charge_response(&mut response_ticket, 6).is_err());
+        admission.release(response_ticket);
+
+        // The idle override seam is test-only and bounded 1..=5000 ms.
+        assert!(admission.set_udp_idle_timeout_ms(0).is_err());
+        assert!(admission.set_udp_idle_timeout_ms(5_001).is_err());
+        assert!(admission.set_udp_idle_timeout_ms(1_000).is_ok());
+        assert_eq!(admission.udp_profile().idle_timeout_ms, 1_000);
+    }
+
+    #[test]
+    fn udp_same_source_replay_is_charged_and_terminalized_after_twelve() {
+        // D082 same-source replay is never free: a byte-identical hello (or a
+        // cached Noise-first retry) is charged one input and one response each
+        // arrival; the 13th replay is refused, the ticket is terminal, and no
+        // further response is granted.
+        let mut admission = ListenerAdmission::new();
+        let peer: SocketAddr = "127.0.0.1:40095".parse().unwrap();
+        let mut ticket = admission.admit_carrier(CarrierKind::Udp, peer).unwrap();
+        for _ in 0..12 {
+            admission.charge_input(&mut ticket, 24, 64).unwrap();
+            let permit = admission.charge_response(&mut ticket, 16).unwrap();
+            admission.suppress_charged_response(permit).unwrap();
+        }
+        // 13th replay: input refused (ticket terminal), then no response and
+        // no later input can be admitted on the same ticket.
+        assert!(admission.charge_input(&mut ticket, 24, 64).is_err());
+        assert!(admission.charge_response(&mut ticket, 16).is_err());
+        assert!(admission.charge_input(&mut ticket, 24, 64).is_err());
+        admission.release(ticket);
+        assert_eq!(admission.process.live_states(), 0);
+
+        // A TCP ticket from the same address is still the 4/4 default.
+        let mut tcp = admission.admit_carrier(CarrierKind::Tcp, peer).unwrap();
+        for _ in 0..4 {
+            admission.charge_input(&mut tcp, 24, 64).unwrap();
+            let permit = admission.charge_response(&mut tcp, 16).unwrap();
+            admission.suppress_charged_response(permit).unwrap();
+        }
+        assert!(admission.charge_input(&mut tcp, 24, 64).is_err());
+        admission.release(tcp);
+        assert_eq!(admission.process.live_states(), 0);
     }
 }
