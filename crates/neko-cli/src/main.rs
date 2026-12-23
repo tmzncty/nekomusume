@@ -2631,13 +2631,26 @@ fn failover_server(args: &[String]) {
             }
         }
         if let Ok((mut stream, peer)) = tcp.accept() {
-            let mut admission = preauth
-                .admit_carrier(preauth::CarrierKind::Tcp, peer)
-                .unwrap_or_else(|_| fail("pre-auth admission rejected"));
-            bound_stream_to_deadline(&stream, experiment_deadline, None)
-                .unwrap_or_else(|_| fail("TCP negotiation deadline elapsed"));
+            // P1: every pre-authentication failure on this accept branch is a
+            // reject-and-continue, the same shape as the `server` command: a
+            // stranger (port scanner, immediate close, silent peer, garbage)
+            // closes its own connection and never exits the server process.
+            // Only setup-constant failures and post-authentication errors may
+            // still `fail`.
+            let mut admission = match preauth.admit_carrier(preauth::CarrierKind::Tcp, peer) {
+                Ok(admission) => admission,
+                Err(_) => {
+                    emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                    continue;
+                }
+            };
+            if bound_stream_to_deadline(&stream, experiment_deadline, None).is_err() {
+                preauth.release(admission);
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
             let mut reader = framed::FramedReader::new(MAX_NEGOTIATION_FRAME);
-            let hello = preauth::read_staged_frame(
+            let hello = match preauth::read_staged_frame(
                 &mut reader,
                 &mut stream,
                 MAX_NEGOTIATION_FRAME,
@@ -2646,29 +2659,60 @@ fn failover_server(args: &[String]) {
                 &mut admission,
                 64,
                 64,
-            )
-            .unwrap_or_else(|_| fail("bad negotiation"));
+            ) {
+                Ok(hello) => hello,
+                Err(_) => {
+                    preauth.release(admission);
+                    emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                    continue;
+                }
+            };
             let mut negotiation =
-                VersionNegotiator::new(NegotiationRole::Server, SUPPORTED_VERSIONS).unwrap();
-            let selection = negotiation
-                .server_accept_hello(&hello)
-                .unwrap_or_else(|_| fail("incompatible negotiation"));
-            bound_stream_to_deadline(&stream, experiment_deadline, None)
-                .unwrap_or_else(|_| fail("TCP negotiation deadline elapsed"));
-            let response_permit_8 = preauth
-                .charge_response(&mut admission, selection.len() + 4)
-                .unwrap_or_else(|_| fail("pre-auth response rejected"));
-            preauth
+                VersionNegotiator::new(NegotiationRole::Server, SUPPORTED_VERSIONS)
+                    .unwrap_or_else(|_| fail("negotiation setup failed"));
+            let selection = match negotiation.server_accept_hello(&hello) {
+                Ok(selection) => selection,
+                Err(_) => {
+                    preauth.release(admission);
+                    emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                    continue;
+                }
+            };
+            if bound_stream_to_deadline(&stream, experiment_deadline, None).is_err() {
+                preauth.release(admission);
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
+            let response_permit_8 =
+                match preauth.charge_response(&mut admission, selection.len() + 4) {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        preauth.release(admission);
+                        emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                        continue;
+                    }
+                };
+            if preauth
                 .send_tcp_response(&mut stream, &selection, response_permit_8)
-                .unwrap_or_else(|_| fail("pre-auth response deadline elapsed"));
-            let binding = negotiation.authenticated_binding().unwrap();
+                .is_err()
+            {
+                preauth.release(admission);
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
+            let binding = negotiation
+                .authenticated_binding()
+                .unwrap_or_else(|_| fail("negotiation binding failed"));
             println!("carrier_event name=tcp_negotiated session=7001 generation=1 version=0");
-            bound_stream_to_deadline(&stream, experiment_deadline, None)
-                .unwrap_or_else(|_| fail("TCP handshake deadline elapsed"));
+            if bound_stream_to_deadline(&stream, experiment_deadline, None).is_err() {
+                preauth.release(admission);
+                emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                continue;
+            }
             reader
                 .set_max_frame_len(1024)
                 .unwrap_or_else(|_| fail("partial frame crossed protocol stage"));
-            let first = preauth::read_staged_frame(
+            let first = match preauth::read_staged_frame(
                 &mut reader,
                 &mut stream,
                 1024,
@@ -2677,18 +2721,30 @@ fn failover_server(args: &[String]) {
                 &mut admission,
                 64,
                 4096,
+            ) {
+                Ok(first) => first,
+                Err(_) => {
+                    preauth.release(admission);
+                    emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                    continue;
+                }
+            };
+            let handshake = ResponderHandshake::new_with_prologue_binding(
+                &id,
+                policy.clone(),
+                DOMAIN,
+                binding.as_bytes(),
             )
-            .unwrap_or_else(|_| fail("bad TCP handshake"));
+            .unwrap_or_else(|_| fail("handshake setup failed"));
             let (resp, mut ss, remote, resume_binding) =
-                ResponderHandshake::new_with_prologue_binding(
-                    &id,
-                    policy.clone(),
-                    DOMAIN,
-                    binding.as_bytes(),
-                )
-                .unwrap()
-                .receive_first_with_resume(&first, context(2))
-                .unwrap_or_else(|_| fail("unauthorized TCP handshake"));
+                match handshake.receive_first_with_resume(&first, context(2)) {
+                    Ok(completed) => completed,
+                    Err(_) => {
+                        preauth.release(admission);
+                        emit_diagnostic(args, "server", "malformed_or_unadmitted", 0, "");
+                        continue;
+                    }
+                };
             if guard
                 .as_mut()
                 .map(|g| {

@@ -540,3 +540,154 @@ fn failover_server_udp_admission_rejections_are_counted_and_survived() {
     let _ = fs::remove_file(&server_identity);
     let _ = fs::remove_file(&client_identity);
 }
+
+// ---------------------------------------------------------------------------
+// 5. TCP regression (P1): failover-server strangers are rejected + continued
+// ---------------------------------------------------------------------------
+
+/// Run a bounded client and wait for its exit within `timeout`. The client
+/// carries its own duration bound; this only turns a hung child into a test
+/// failure instead of an unbounded wait.
+fn bounded_client_output(args: &[String], timeout: Duration) -> std::process::Output {
+    let (tx, rx) = channel();
+    let args = args.to_vec();
+    thread::spawn(move || {
+        let out = Command::new(bin())
+            .args(&args)
+            .output()
+            .expect("client spawn");
+        let _ = tx.send(out);
+    });
+    rx.recv_timeout(timeout)
+        .unwrap_or_else(|_| panic!("client did not exit within {timeout:?}"))
+}
+
+#[test]
+fn failover_server_tcp_strangers_are_rejected_and_survived() {
+    let _ports = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let port = lease_port();
+    let server_identity = tmp("failover-tcp-stranger-server");
+    let client_identity = tmp("failover-tcp-stranger-client");
+    let client_key = keygen(&client_identity);
+    let server_key = keygen(&server_identity);
+    let mut server = spawn_line_server(&[
+        "failover-server".to_string(),
+        "--udp-port".into(),
+        port.to_string(),
+        "--tcp-port".into(),
+        port.to_string(),
+        "--udp-bind".into(),
+        format!("127.0.0.1:{port}"),
+        "--tcp-bind".into(),
+        format!("127.0.0.1:{port}"),
+        "--identity".into(),
+        server_identity.to_string_lossy().into_owned(),
+        "--client-key".into(),
+        client_key,
+        "--server-key".into(),
+        server_key.clone(),
+        "--count".into(),
+        "1".into(),
+        "--bytes".into(),
+        "16".into(),
+        "--duration".into(),
+        "20".into(),
+        "--diagnostic".into(),
+        "--experiment-id".into(),
+        "failover-tcp-stranger".into(),
+    ]);
+    server.wait_marker("\"event\":\"start\"", Duration::from_secs(5));
+    let addr = format!("127.0.0.1:{port}");
+
+    // Stranger 1: connect, send nothing, close immediately (scanner half-open).
+    drop(bounded_connect(&addr));
+    assert!(
+        server.alive(),
+        "failover server died on an immediate TCP close"
+    );
+
+    // Stranger 2: connect and send a framed but unauthenticated hello.
+    abusive_connection(&addr);
+    assert!(
+        server.alive(),
+        "failover server died on a garbage TCP hello"
+    );
+
+    // Stranger 3: connect, stay silent for a bounded pause, then close.
+    let silent = bounded_connect(&addr);
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        server.alive(),
+        "failover server died on a silent TCP connection"
+    );
+    drop(silent);
+    assert!(
+        server.alive(),
+        "failover server died when a silent TCP peer closed"
+    );
+
+    // Each stranger produced one bounded classification diagnostic and the
+    // listener is still live.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut classified = 0usize;
+    while Instant::now() < deadline {
+        for line in server.drain_available() {
+            if line.contains("malformed_or_unadmitted") {
+                classified += 1;
+            }
+        }
+        if classified >= 3 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        server.alive(),
+        "failover server died after the TCP stranger phase"
+    );
+    assert_eq!(
+        classified, 3,
+        "expected one malformed_or_unadmitted diagnostic per TCP stranger"
+    );
+
+    // A legitimate failover client still completes the bounded exchange.
+    let client = bounded_client_output(
+        &[
+            "failover-client".to_string(),
+            "--addr".into(),
+            "127.0.0.1".into(),
+            "--udp-port".into(),
+            port.to_string(),
+            "--tcp-port".into(),
+            port.to_string(),
+            "--identity".into(),
+            client_identity.to_string_lossy().into_owned(),
+            "--server-key".into(),
+            server_key,
+            "--count".into(),
+            "1".into(),
+            "--bytes".into(),
+            "16".into(),
+            "--duration".into(),
+            "3".into(),
+        ],
+        Duration::from_secs(10),
+    );
+    assert!(
+        client.status.success(),
+        "legitimate failover client failed after TCP strangers: stdout={} stderr={}",
+        String::from_utf8_lossy(&client.stdout),
+        String::from_utf8_lossy(&client.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&client.stdout).contains("failover_client_ok"),
+        "stdout={}",
+        String::from_utf8_lossy(&client.stdout)
+    );
+    let log = server.wait_marker("failover_server_ok", Duration::from_secs(10));
+    assert!(log.contains("failover_server_ok"), "{log}");
+    let status = server.exit_bounded(Duration::from_secs(10));
+    assert!(status.success(), "failover server did not exit cleanly");
+    let _ = fs::remove_file(&server_identity);
+    let _ = fs::remove_file(&client_identity);
+}
