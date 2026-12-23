@@ -364,7 +364,12 @@ pub fn run(args: &[String]) {
         while authenticated.is_none() {
             let (mut socket, peer) = match listener.accept() {
                 Ok(accepted) => accepted,
-                Err(e) => fail(format!("accept: {e}")),
+                // P1 nit: a transient accept error (ECONNABORTED, EMFILE, ...)
+                // closes no session; back off instead of exiting the listener.
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                }
             };
             crate::bulk::apply_f1_nodelay(&socket);
             let mut preauth = crate::preauth::ListenerAdmission::new();
@@ -377,6 +382,19 @@ pub fn run(args: &[String]) {
                     continue;
                 }
             };
+            // P1 (reviewer): the accepted stream has no read timeout by default,
+            // so the handshake deadline in `server_handshake` was never observed
+            // and one silent stranger could pin the single-threaded accept loop
+            // forever. Poll like periodic/bulk (100 ms) so that deadline fires.
+            if socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .is_err()
+            {
+                preauth.release(admission);
+                eprintln!("neko: socket timeout setup failed (connection closed)");
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+                continue;
+            }
             match server_handshake(
                 &mut socket,
                 &identity,
@@ -384,7 +402,13 @@ pub fn run(args: &[String]) {
                 &mut preauth,
                 &mut admission,
             ) {
-                Ok(session) => authenticated = Some((socket, preauth, admission, session, peer)),
+                Ok(session) => {
+                    // Post-authentication reads keep the original blocking
+                    // behaviour; the short poll timeout only bounds the
+                    // pre-auth handshake deadline.
+                    let _ = socket.set_read_timeout(None);
+                    authenticated = Some((socket, preauth, admission, session, peer));
+                }
                 Err(reason) => {
                     preauth.release(admission);
                     eprintln!("neko: {reason} (connection closed)");

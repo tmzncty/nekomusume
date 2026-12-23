@@ -378,7 +378,12 @@ pub(super) fn server(args: &[String]) {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            Err(_) => fail("accept failed"),
+            // P1 nit: a transient accept error (ECONNABORTED, EMFILE, ...)
+            // closes no session; back off like WouldBlock instead of exiting.
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
         };
         stream
             .set_read_timeout(Some(Duration::from_millis(100)))

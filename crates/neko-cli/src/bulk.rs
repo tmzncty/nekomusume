@@ -237,7 +237,9 @@ pub(super) fn server(args: &[String]) {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => fail("accept failed"),
+            // P1 nit: a transient accept error (ECONNABORTED, EMFILE, ...)
+            // closes no session; back off like WouldBlock instead of exiting.
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
     let Some((mut stream, mut secure)) = authenticated else {
@@ -686,7 +688,9 @@ fn server_multi(cfg: &BulkConfig, args: &[String]) {
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => fail("accept failed"),
+            // P1 nit: a transient accept error (ECONNABORTED, EMFILE, ...)
+            // closes no session; back off like WouldBlock instead of exiting.
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
     if (authed.len() as u32) < cfg.streams {
