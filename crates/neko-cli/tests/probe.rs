@@ -10315,7 +10315,10 @@ fn udp_plpmtud_flag_off_sends_no_probe_and_refuses_oversize() {
 /// - `delay_c2s` / `delay_s2c` hold each accepted datagram for that long
 ///   before forwarding it (due-time queue, small bounded sleep).
 /// - `loss_percent_c2s` / `loss_percent_s2c` drop that percentage of datagrams
-///   deterministically from a seeded 64-bit xorshift.
+///   deterministically from a seeded 64-bit xorshift (`handshake_only_loss`
+///   stops the loss once the two server->client handshake frames — selection
+///   and Noise response — have both been forwarded, so the regressions stay
+///   in the D082 handshake scope).
 /// - `drop_s2c` drops server->client datagrams by 0-based ordinal over every
 ///   server->client datagram the relay sees: 0 = negotiation selection,
 ///   1 = Noise response, 2.. = post-auth frames in server send order (for a
@@ -10324,6 +10327,7 @@ struct UdpRelayFault {
     seed: u64,
     loss_percent_c2s: u32,
     loss_percent_s2c: u32,
+    handshake_only_loss: bool,
     drop_s2c: &'static [usize],
     delay_c2s: Duration,
     delay_s2c: Duration,
@@ -10344,6 +10348,7 @@ fn spawn_udp_impairment_relay(
         let mut buf = [0u8; 65536];
         let mut client: Option<std::net::SocketAddr> = None;
         let mut s2c_ordinal = 0usize;
+        let mut forwarded_s2c = 0usize;
         let mut state = if fault.seed == 0 {
             0x9e37_79b9_7f4a_7c15
         } else {
@@ -10380,11 +10385,14 @@ fn spawn_udp_impairment_relay(
                 if fault.drop_s2c.contains(&ordinal) {
                     continue;
                 }
-                if fault.loss_percent_s2c > 0
+                let lossy = !fault.handshake_only_loss || forwarded_s2c < 2;
+                if lossy
+                    && fault.loss_percent_s2c > 0
                     && (next_random() % 100) < fault.loss_percent_s2c as u64
                 {
                     continue;
                 }
+                forwarded_s2c += 1;
                 if fault.delay_s2c.is_zero() {
                     let _ = relay.send_to(&buf[..n], peer);
                 } else {
@@ -10392,7 +10400,9 @@ fn spawn_udp_impairment_relay(
                 }
             } else {
                 client.get_or_insert(from);
-                if fault.loss_percent_c2s > 0
+                let lossy = !fault.handshake_only_loss || forwarded_s2c < 2;
+                if lossy
+                    && fault.loss_percent_c2s > 0
                     && (next_random() % 100) < fault.loss_percent_c2s as u64
                 {
                     continue;
@@ -10544,6 +10554,7 @@ fn reliable_udp_handshake_survives_loopback_delay() {
             seed: 0,
             loss_percent_c2s: 0,
             loss_percent_s2c: 0,
+            handshake_only_loss: false,
             drop_s2c: &[],
             delay_c2s: Duration::from_millis(100),
             delay_s2c: Duration::from_millis(150),
@@ -10590,6 +10601,7 @@ fn reliable_udp_handshake_survives_deterministic_response_drops() {
             seed: 0,
             loss_percent_c2s: 0,
             loss_percent_s2c: 0,
+            handshake_only_loss: false,
             drop_s2c: &[0, 1, 3, 4],
             delay_c2s: Duration::ZERO,
             delay_s2c: Duration::ZERO,
@@ -10637,9 +10649,11 @@ fn reliable_udp_handshake_survives_deterministic_response_drops() {
 #[test]
 fn reliable_udp_handshake_survives_lossy_loopback() {
     // D082 F1: deterministic 20% bidirectional loss across three seeds (11 is
-    // the seed that failed in the reliable-UDP loss probe). Every retry is
-    // charged; the bounded 450 ms / 4000 ms handshake and the 2000 ms UDP
-    // pre-auth idle window keep the ticket alive across lost flights.
+    // the seed that failed in the reliable-UDP loss probe). The loss applies
+    // until both handshake replies have been forwarded — the D082 F1 scope.
+    // Every retry is charged; the bounded 450 ms / 4000 ms handshake and the
+    // 2000 ms UDP pre-auth idle window keep the ticket alive across lost
+    // flights.
     for seed in [11u64, 12, 7] {
         let r = run_failover_over_relay(RelayRun {
             name: &format!("d082-loss20s{seed}"),
@@ -10647,6 +10661,7 @@ fn reliable_udp_handshake_survives_lossy_loopback() {
                 seed,
                 loss_percent_c2s: 20,
                 loss_percent_s2c: 20,
+                handshake_only_loss: true,
                 drop_s2c: &[],
                 delay_c2s: Duration::ZERO,
                 delay_s2c: Duration::ZERO,
@@ -10698,6 +10713,7 @@ fn reliable_udp_settlement_pto_recovers_lost_carrier_packet_acks() {
             seed: 0,
             loss_percent_c2s: 0,
             loss_percent_s2c: 0,
+            handshake_only_loss: false,
             drop_s2c: &[2, 4],
             delay_c2s: Duration::ZERO,
             delay_s2c: Duration::ZERO,
@@ -10778,6 +10794,7 @@ fn reliable_udp_incomplete_settlement_fails_over_under_ahf() {
             seed: 0,
             loss_percent_c2s: 0,
             loss_percent_s2c: 0,
+            handshake_only_loss: false,
             drop_s2c: &[],
             delay_c2s: Duration::ZERO,
             delay_s2c: Duration::ZERO,
