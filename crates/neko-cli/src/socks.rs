@@ -937,11 +937,13 @@ pub fn server(args: &[String]) {
     if !crate::measurement::enabled() {
         fail("socks-server requires NEKO_MEASUREMENT=1 (research scope, D071)");
     }
-    let port: u16 = option(args, "--port")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(40086);
-    if !(40080..=40100).contains(&port) {
-        fail("port outside 40080-40100");
+    let port: u16 = match option(args, "--port") {
+        // D081: an unparseable value is refused, never silently defaulted.
+        Some(v) => v.parse().unwrap_or_else(|_| fail("invalid port")),
+        None => 40086,
+    };
+    if !(crate::MIN_PORT..=crate::MAX_PORT).contains(&port) {
+        fail(crate::PORT_OUTSIDE);
     }
     let bind = option(args, "--bind").unwrap_or_else(|| format!("0.0.0.0:{port}"));
     let bind: SocketAddr = bind.parse().unwrap_or_else(|_| fail("invalid --bind"));

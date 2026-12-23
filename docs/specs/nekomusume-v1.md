@@ -168,11 +168,12 @@ IP
 ```
 
 **V1-2.3 [I] Port plan (D081).** Defaults are `--udp-port 40081` and
-`--tcp-port 40080`. D081 opens both flags to any non-privileged port and keeps
-the current `40080..=40100` restriction only as the research-binary default
-bound until the follow-up implementation change lands. The v1 specification
-places no normative constraint on port numbers other than "the two peers agree
-on them out of band".
+`--tcp-port 40080` (unchanged). D081 opens the port flags to any non-privileged
+port: the CLI accepts `1024..=65535` on every port flag (`--port`,
+`--udp-port`, `--tcp-port`) and refuses privileged ports (<1024) by default
+(`V1-2.4`). The D081 follow-up implementation is in this revision. The v1
+specification places no normative constraint on port numbers other than "the
+two peers agree on them out of band".
 
 **V1-2.4 [NC]** Privileged ports (<1024), port hopping, multi-port
 parallelism, and running inside another protocol's encapsulation are v1
@@ -681,7 +682,7 @@ detail.
 | periodic `--count` | 1–600 | [I] |
 | exchange duration | 1–30 s (`MAX_DURATION`) | [N] |
 | workload / periodic duration | 1–600 s (`MAX_WORKLOAD_DURATION`) | [N] |
-| ports (current research bound) | 40080–40100 (`MAX_PORT`) | [I] — D081 opens this |
+| ports (v1 range, D081 follow-up) | 1024–65535 (`MIN_PORT`..=`MAX_PORT`) | [N] — defaults unchanged |
 | default UDP port / TCP port | 40081 / 40080 | [I] |
 | periodic `--interval-ms` | 100–5000 | [N] |
 | periodic `--setup-timeout-ms` | 1–10 000 (default 5 000) | [N] |
@@ -840,6 +841,7 @@ clause, this document governs v1.
 | `docs/spec/m5-release-readiness-gate.md` | "1–1200-byte payloads, 1–30-second duration" | **V1-10.1** distinguishes 1200 (echo) from 1170 (frame-wrapped), and 30 s from 600 s workload duration |
 | `docs/spec/m5-release-readiness-gate.md` | "protocol freeze … remain blocked" (status note) | D080 freezes a **v1 specification**, not the release gate; the gate's "protocol freeze" claim remains blocked — D080 is an internal candidate specification freeze, not an exception — and the gate's status is unchanged and release approvals remain blocked |
 | `docs/spec/m5-release-readiness-gate.md` | "bounded probe runtime boundary" (1–1200 B / 1–30 s / one exchange); "no command in this repository should silently widen that boundary" | the v1 scope decision (`V1-1.7`, D080) puts periodic (1–600 s) and multistream in the v1 surface, with 1170 B frame-wrapped/periodic payloads and 600 s durations — an **explicit** scope decision, not a silent widening; the gate's `Status: blocked` is unchanged |
+| `docs/spec/m5-release-readiness-gate.md` | "permits only TCP/UDP ports 40080–40100" | **V1-2.3**, **V1-10.1** (D081 follow-up): the CLI accepts `1024..=65535` on every port flag and refuses `<1024` by default; defaults 40080/40081 unchanged. An explicit decision (D081), not a silent widening; the m5 text stays as history and `Status: blocked` is unchanged |
 | `docs/specs/nekomusume-session-v0.md` | provisional entry point, not frozen | **V1** replaces it as the normative entry point; v0 remains as history |
 | `docs/spec/m2-plpmtud.md` | no numeric MTU bounds | **V1-9.8.1** — now **[I]**, not frozen: opt-in research — gives `PLPMTUD_MAX_MTU = 1500` and 1422/1402 probe plaintext; the kind 6/7 grammar stays [N] in **V1-6.1** |
 | `docs/spec/m2-fec.md`, `m4-*.md` | candidate/disabled | **V1-9.9**–**V1-9.11**, **V1-12**: v1 non-commitments |

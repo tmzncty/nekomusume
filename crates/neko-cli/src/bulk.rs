@@ -43,10 +43,13 @@ fn config(args: &[String]) -> Result<BulkConfig, &'static str> {
             .parse()
             .map_err(|_| "invalid numeric argument")
     };
-    let port = num("--port", "40080")? as u16;
-    if !(40080..=MAX_PORT).contains(&port) {
-        return Err("port outside 40080-40100");
+    let port = num("--port", "40080")?;
+    // D081: validate at the u64 width before narrowing, so a value above
+    // 65535 cannot wrap into the accepted range.
+    if !(MIN_PORT as u64..=MAX_PORT as u64).contains(&port) {
+        return Err(PORT_OUTSIDE);
     }
+    let port = port as u16;
     let record_bytes = num("--record-bytes", &DEFAULT_RECORD_BYTES.to_string())? as usize;
     // R1 (D074): three TCP tiers {4096, 14336, 28672}. Tier semantics: the
     // SEALED ELEMENT size — the minimal app header (18B: stream 8 + offset

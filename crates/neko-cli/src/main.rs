@@ -56,7 +56,15 @@ const USAGE: &str = "Usage: neko <server|client|probe|health-observe|failover|mu
   lab --scenario reliable-udp [--rounds 4-64] [--drop-every 0|2-16] [--drop-ack-every 0-16] [--settle-ms 1-20000] [--json]: bounded loopback reliable-UDP fixture (controlled suppression is not natural loss; manager decision only, no TCP socket; not production)
   --count N: bounded authenticated exchanges (1-64; periodic 1-600)\n  periodic-*: one TCP Session, duration 1-600s, interval 100-5000ms, <=1MiB app data; reconnect unsupported\n  failover --role server|client: canonical bounded failover command\n  failover --reliable-udp: experimental reliable-UDP transport (the initial two reliable records retransmit on PTO); server --duration must outlive the client - non-AHF (without --migration-back): > client duration + replay ~80 ms per remaining record + handshake; with --automatic-health-failover: >= 2x client + ~3-4 s - so default equal durations expire the server first\n  failover-server|failover-client: legacy aliases for failover\n  NEKO_MEASUREMENT=1 (research-only): relaxes duration/count/periodic-byte/multistream ceilings for limit measurement (see capabilities); default limits always apply otherwise
   capabilities [--json]: secret-free build, command, default, and limit report\n\nBounded authenticated research probe only; research-scope SOCKS5 entry (socks-server/socks-client, measurement-gated) per D071.\n";
-const MAX_PORT: u16 = 40100;
+/// D081: the v1 accepted port range is any unprivileged port —
+/// `1024..=65535`. Privileged ports (<1024) need an explicit per-run
+/// authorization and are refused by default (V1-2.4).
+pub(crate) const MIN_PORT: u16 = 1024;
+pub(crate) const MAX_PORT: u16 = 65535;
+/// D081: the single rejection text for an out-of-range port; a unit test
+/// keeps these literals in sync with `MIN_PORT`/`MAX_PORT`.
+pub(crate) const PORT_OUTSIDE: &str = "port outside 1024-65535";
+pub(crate) const PORTS_OUTSIDE: &str = "ports outside 1024-65535";
 const MAX_BYTES: usize = neko_crypto::MAX_UNRELIABLE_DATAGRAM;
 /// `--bytes` ceiling for commands whose payload is wrapped in a
 /// `ProcessMessage::Data` frame before `seal_unreliable` (failover and endpoint
@@ -120,7 +128,7 @@ fn capabilities(args: &[String]) {
                 "\"defaults\":{{\"bytes\":32,\"count\":1,\"duration_seconds\":10}},",
                 "\"limits\":{{\"bytes_max\":{},\"periodic_bytes_max\":{},\"count_max\":{},\"duration_seconds_max\":{},",
                 "\"workload_duration_seconds_max\":{},\"periodic_total_bytes_max\":{},",
-                "\"port_min\":40080,\"port_max\":{}}},",
+                "\"port_min\":{},\"port_max\":{}}},",
                 "\"commands\":[",
                 "{{\"name\":\"client\",\"maturity\":\"research\"}},",
                 "{{\"name\":\"server\",\"maturity\":\"research\"}},",
@@ -154,6 +162,7 @@ fn capabilities(args: &[String]) {
             duration_max,
             workload_duration_max,
             total_bytes_max,
+            MIN_PORT,
             MAX_PORT
         );
     } else {
@@ -166,17 +175,18 @@ fn capabilities(args: &[String]) {
         println!("defaults bytes=32 count=1 duration_seconds=10");
         if measurement::enabled() {
             println!(
-                "limits bytes=1-{} periodic_bytes=1-1170 count=1-{} duration_seconds=1-{} workload_duration_seconds=1-{} ports=40080-{} measurement_mode=true relaxed_limits research_only",
+                "limits bytes=1-{} periodic_bytes=1-1170 count=1-{} duration_seconds=1-{} workload_duration_seconds=1-{} ports={}-{} measurement_mode=true relaxed_limits research_only",
                 MAX_BYTES,
                 MEASUREMENT_EXCHANGE_COUNT_MAX,
                 MEASUREMENT_DURATION_MAX,
                 MEASUREMENT_DURATION_MAX,
+                MIN_PORT,
                 MAX_PORT
             );
         } else {
             println!(
-                "limits bytes=1-{} periodic_bytes=1-1170 count=1-64 duration_seconds=1-{} workload_duration_seconds=1-{} ports=40080-{}",
-                MAX_BYTES, MAX_DURATION, MAX_WORKLOAD_DURATION, MAX_PORT
+                "limits bytes=1-{} periodic_bytes=1-1170 count=1-64 duration_seconds=1-{} workload_duration_seconds=1-{} ports={}-{}",
+                MAX_BYTES, MAX_DURATION, MAX_WORKLOAD_DURATION, MIN_PORT, MAX_PORT
             );
         }
         println!(
@@ -550,8 +560,8 @@ fn common(args: &[String]) -> (String, u16, usize, Duration) {
     let p = parse(args, "--port", None)
         .parse()
         .unwrap_or_else(|_| fail("invalid port"));
-    if !(40080..=MAX_PORT).contains(&p) {
-        fail("port outside 40080-40100")
+    if !(MIN_PORT..=MAX_PORT).contains(&p) {
+        fail(PORT_OUTSIDE)
     };
     let bytes = parse(args, "--bytes", Some("32"))
         .parse()
@@ -1962,8 +1972,8 @@ fn failover_server(args: &[String]) {
     let tp = parse(args, "--tcp-port", Some("40080"))
         .parse::<u16>()
         .unwrap_or_else(|_| fail("invalid TCP port"));
-    if !(40080..=MAX_PORT).contains(&up) || !(40080..=MAX_PORT).contains(&tp) {
-        fail("ports outside 40080-40100")
+    if !(MIN_PORT..=MAX_PORT).contains(&up) || !(MIN_PORT..=MAX_PORT).contains(&tp) {
+        fail(PORTS_OUTSIDE)
     }
     let udp_bind = parse(args, "--udp-bind", Some(&format!("0.0.0.0:{up}")))
         .parse::<SocketAddr>()
@@ -3612,8 +3622,8 @@ fn failover_client(args: &[String]) {
     let tp = parse(args, "--tcp-port", Some("40080"))
         .parse::<u16>()
         .unwrap_or_else(|_| fail("invalid TCP port"));
-    if !(40080..=MAX_PORT).contains(&up) || !(40080..=MAX_PORT).contains(&tp) {
-        fail("ports outside 40080-40100")
+    if !(MIN_PORT..=MAX_PORT).contains(&up) || !(MIN_PORT..=MAX_PORT).contains(&tp) {
+        fail(PORTS_OUTSIDE)
     }
     let automatic_health_failover = args.iter().any(|a| a == "--automatic-health-failover");
     let migration_back = args.iter().any(|a| a == "--migration-back");
@@ -5506,8 +5516,8 @@ fn endpoint_rebind_server(args: &[String]) {
     let port = parse(args, "--udp-port", Some("40081"))
         .parse::<u16>()
         .unwrap_or_else(|_| fail("invalid UDP port"));
-    if !(40080..=MAX_PORT).contains(&port) {
-        fail("port outside 40080-40100")
+    if !(MIN_PORT..=MAX_PORT).contains(&port) {
+        fail(PORT_OUTSIDE)
     }
     let bind = parse(args, "--udp-bind", Some(&format!("0.0.0.0:{port}")))
         .parse::<SocketAddr>()
@@ -7318,6 +7328,21 @@ fn main() {
 #[cfg(test)]
 mod cli_regression_tests {
     use super::*;
+
+    #[test]
+    fn port_range_rejection_text_matches_the_d081_constants() {
+        // D081: 1024..=65535; the two literals are what the modules that
+        // return `&'static str` reuse, so they must match the constants.
+        assert_eq!(format!("{MIN_PORT}-{MAX_PORT}"), "1024-65535");
+        assert_eq!(PORT_OUTSIDE, format!("port outside {MIN_PORT}-{MAX_PORT}"));
+        assert_eq!(
+            PORTS_OUTSIDE,
+            format!("ports outside {MIN_PORT}-{MAX_PORT}")
+        );
+        assert!((MIN_PORT..=MAX_PORT).contains(&1024));
+        assert!((MIN_PORT..=MAX_PORT).contains(&65535));
+        assert!(!(MIN_PORT..=MAX_PORT).contains(&1023));
+    }
     #[test]
     fn silent_standby_exhausts_resume_budget_without_admission() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

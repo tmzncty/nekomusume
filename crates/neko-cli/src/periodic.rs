@@ -54,9 +54,12 @@ fn config(args: &[String]) -> Result<Config, &'static str> {
                 .map_err(|_| "invalid key-update-after")?,
         ),
     };
-    if !(40080..=MAX_PORT as u64).contains(&port) {
-        return Err("port outside 40080-40100");
+    // D081: validate at the u64 width before narrowing, so a value above
+    // 65535 cannot wrap into the accepted range.
+    if !(MIN_PORT as u64..=MAX_PORT as u64).contains(&port) {
+        return Err(PORT_OUTSIDE);
     }
+    let port = port as u16;
     // #3 fix: validate against the true sealed-frame ceiling (1170), not
     // the raw datagram ceiling (1200). bytes above 1170 pass the raw bound
     // but abort at the first seal unwrap; reject them here instead, with
@@ -134,7 +137,7 @@ fn config(args: &[String]) -> Result<Config, &'static str> {
         return Err("key-update-after must be between 1 and count-1");
     }
     Ok(Config {
-        port: port as u16,
+        port,
         bytes: bytes as usize,
         count: count as usize,
         duration: Duration::from_secs(duration),
@@ -815,10 +818,15 @@ mod tests {
         // exactly one past each edge. Post-#3 the payload edge is the sealed
         // frame ceiling 1170 (= 1200 - PROCESS_DATA_HEADER_LEN), not the raw
         // datagram bound the config layer used to claim.
+        // D081: the port window is the unprivileged range 1024..=65535.
+        assert!(config(&args(&["periodic-client", "--port", "1024"])).is_ok());
+        assert!(config(&args(&["periodic-client", "--port", "65535"])).is_ok());
+        assert!(config(&args(&["periodic-client", "--port", "1023"])).is_err());
+        assert!(config(&args(&["periodic-client", "--port", "65536"])).is_err());
+        // No u16 wrap: 65536 + 1024 must not alias to 1024.
+        assert!(config(&args(&["periodic-client", "--port", "66560"])).is_err());
         assert!(config(&args(&["periodic-client", "--port", "40080"])).is_ok());
         assert!(config(&args(&["periodic-client", "--port", "40100"])).is_ok());
-        assert!(config(&args(&["periodic-client", "--port", "40079"])).is_err());
-        assert!(config(&args(&["periodic-client", "--port", "40101"])).is_err());
         assert!(config(&args(&["periodic-client", "--bytes", "1"])).is_ok());
         assert!(config(&args(&["periodic-client", "--bytes", "0"])).is_err());
         assert!(config(&args(&["periodic-client", "--bytes", "1170"])).is_ok());
