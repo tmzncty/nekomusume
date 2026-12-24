@@ -678,18 +678,34 @@ pub(super) fn client(args: &[String]) {
                     let decoded = ProcessMessage::decode(&plain)
                         .unwrap_or_else(|_| fail("malformed delivery acknowledgement"));
                     if ack_matches(&plain, &record) {
-                        if !acknowledged.insert(key) {
+                        if acknowledged.contains(&key) {
                             duplicates += 1;
                             continue;
                         }
-                        runtime
+                        // Never unwrap the ledger result: once an earlier
+                        // record was counted missing, its ack never reached
+                        // delivery_ack, so the runtime watermark still sits
+                        // before it and a genuine matching ack for a later
+                        // record is refused by the H-R9-075 forward-gap
+                        // guard (`offset > current` -> Protocol). Classify
+                        // the rejection instead of panicking: the record is
+                        // counted missing so attempted = confirmed + missing
+                        // still holds, and the run ends with the existing
+                        // missing-record classification.
+                        if runtime
                             .delivery_ack(
                                 record.stream,
                                 record.offset,
                                 record.data.len(),
                                 start.elapsed().as_millis() as u64,
                             )
-                            .unwrap();
+                            .is_err()
+                        {
+                            missing += 1;
+                            missed.insert(key);
+                            break;
+                        }
+                        acknowledged.insert(key);
                         confirmed += 1;
                         latencies.push(sent_at.elapsed().as_millis());
                         ok = true;
@@ -715,10 +731,26 @@ pub(super) fn client(args: &[String]) {
                             continue;
                         }
                         // Late confirmation of a record already counted
-                        // missing (the frame can complete after its ack
-                        // deadline); the record stays missing, the Session
-                        // stays up.
+                        // missing (the frame completed after its ack
+                        // deadline). The record stays missing — it was
+                        // already reported and counted, so attempted =
+                        // confirmed + missing holds — but the authenticated
+                        // ack is applied to the runtime ledger so the send
+                        // watermark advances past the gap and the following
+                        // acks can be confirmed normally. Acks leave the
+                        // server in record order on this one in-order
+                        // stream, so a late ack always meets the watermark
+                        // at its own offset; if the ledger still refuses
+                        // (an earlier ack is truly gone), the error is
+                        // ignored here — never a panic — and later records
+                        // fall into the missing classification above.
                         if missed.contains(&(offset, len)) {
+                            let _ = runtime.delivery_ack(
+                                STREAM,
+                                offset,
+                                len,
+                                start.elapsed().as_millis() as u64,
+                            );
                             continue;
                         }
                     }
