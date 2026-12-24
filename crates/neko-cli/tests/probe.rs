@@ -8939,6 +8939,19 @@ fn start_periodic_server(
     client_key: &str,
     extra: &[&str],
 ) -> ReadyServer {
+    start_periodic_server_with_count(bin, port, identity, client_key, "3", extra)
+}
+
+/// `start_periodic_server` with an explicit `--count` (the default helper fixes
+/// it at 3); the other defaults are identical.
+fn start_periodic_server_with_count(
+    bin: &str,
+    port: u16,
+    identity: &std::path::Path,
+    client_key: &str,
+    count: &str,
+    extra: &[&str],
+) -> ReadyServer {
     let mut command = Command::new(bin);
     command
         .args([
@@ -8954,7 +8967,7 @@ fn start_periodic_server(
             "--duration",
             "5",
             "--count",
-            "3",
+            count,
             "--bytes",
             "16",
             "--interval-ms",
@@ -8977,6 +8990,74 @@ fn start_periodic_server(
         startup_log,
         ready_proof: ReadyProof { _private: () },
     }
+}
+
+/// One-connection loopback TCP relay in front of the periodic server. Both
+/// directions of the fixture are length-prefixed frames; the server -> client
+/// direction forwards every frame immediately except frame `delay_frame`
+/// (0-based), which is held for `delay`. Later frames queue behind the held
+/// one, so stream order is preserved. Used to make exactly one acknowledgement
+/// arrive after its ack deadline while every following one is on time.
+fn spawn_frame_delay_relay(
+    listener: TcpListener,
+    upstream: std::net::SocketAddr,
+    delay_frame: usize,
+    delay: Duration,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let Ok((client, _)) = listener.accept() else {
+            return;
+        };
+        let Ok(server) = TcpStream::connect(upstream) else {
+            return;
+        };
+        let (mut client_r, mut client_w) = (client.try_clone().unwrap(), client);
+        let (mut server_r, mut server_w) = (server.try_clone().unwrap(), server);
+        let forward = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match client_r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if server_w.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = server_w.shutdown(std::net::Shutdown::Write);
+        });
+        let mut pending: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut frame_index = 0usize;
+        'frames: loop {
+            let n = match server_r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            pending.extend_from_slice(&buf[..n]);
+            loop {
+                if pending.len() < 4 {
+                    break;
+                }
+                let len =
+                    u32::from_be_bytes([pending[0], pending[1], pending[2], pending[3]]) as usize;
+                if pending.len() < 4 + len {
+                    break;
+                }
+                if frame_index == delay_frame {
+                    thread::sleep(delay);
+                }
+                frame_index += 1;
+                if client_w.write_all(&pending[..4 + len]).is_err() {
+                    break 'frames;
+                }
+                pending.drain(..4 + len);
+            }
+        }
+        let _ = client_w.shutdown(std::net::Shutdown::Both);
+        let _ = forward.join();
+    })
 }
 
 #[test]
@@ -9366,6 +9447,178 @@ fn periodic_session_late_ack_is_missing_not_a_disconnect() {
         "{err}"
     );
     let _ = finish_server(server);
+    let _ = fs::remove_file(sp);
+    let _ = fs::remove_file(cp);
+}
+
+#[test]
+fn periodic_session_ack_after_a_lost_ack_is_missing_not_a_panic() {
+    // Regression (soak attempt 3 segment 2, 04:00:40, rc=-6): with ack 3
+    // dropped, the runtime send watermark stays behind; the genuine
+    // authenticated ack of record 4 is then refused by the runtime's
+    // forward-gap guard (H-R9-075, offset > watermark -> Protocol) and the
+    // client unwrapped that Err and panicked. Record 4 and record 5 must be
+    // counted missing (attempted = confirmed + missing), never a panic, and
+    // the run closes with the missing-record classification.
+    let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    let sp = tmp("periodic-lost-ack-server");
+    let cp = tmp("periodic-lost-ack-client");
+    let ck = key(bin, &cp);
+    let sk = key(bin, &sp);
+    let port_lease = periodic_test_port();
+    let port = port_lease.port();
+    port_lease.release();
+    let server =
+        start_periodic_server_with_count(bin, port, &sp, &ck, "5", &["--test-drop-ack", "3"]);
+    let out = bounded_client_output(
+        Command::new(bin).args([
+            "periodic-client",
+            "--port",
+            &port.to_string(),
+            "--addr",
+            &format!("127.0.0.1:{port}"),
+            "--identity",
+            cp.to_str().unwrap(),
+            "--server-key",
+            &sk,
+            "--duration",
+            "5",
+            "--count",
+            "5",
+            "--bytes",
+            "16",
+            "--interval-ms",
+            "100",
+            "--ack-timeout-ms",
+            "500",
+        ]),
+        Duration::from_secs(10),
+    );
+    let log = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!err.contains("panicked"), "{log}\n{err}");
+    assert!(
+        !err.contains("periodic Session disconnected"),
+        "{log}\n{err}"
+    );
+    assert_eq!(out.status.code(), Some(2), "{log}\n{err}");
+    assert!(
+        log.contains("periodic_interval seq=2 sent=true confirmed=true missing=false"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains("periodic_interval seq=3 sent=true confirmed=false missing=true duplicate=false latency_ms=null"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains("periodic_interval seq=4 sent=true confirmed=false missing=true duplicate=false latency_ms=null"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains("periodic_interval seq=5 sent=true confirmed=false missing=true duplicate=false latency_ms=null"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains(
+            "periodic_summary transport=tcp session=7201 stream=1 attempted=5 confirmed=2 missing=3 duplicates=0 "
+        ),
+        "{log}\n{err}"
+    );
+    assert!(
+        err.contains("periodic Session completed with missing records"),
+        "{err}"
+    );
+    let (status, server_log) = finish_server(server);
+    assert!(status.success(), "status={status:?} {server_log}");
+    let _ = fs::remove_file(sp);
+    let _ = fs::remove_file(cp);
+}
+
+#[test]
+fn periodic_session_late_ack_repairs_the_watermark_for_later_acks() {
+    // Same regression, repaired path: the relay holds the first
+    // acknowledgement past its ack deadline while every following
+    // acknowledgement is on time. Record 1 is counted missing; its late
+    // authenticated ack is then applied to the runtime ledger so the send
+    // watermark advances past the gap and records 2..5 are confirmed
+    // normally (on the pre-fix code the first later ack panics instead).
+    // Server -> client frames: 0 negotiation, 1 Noise response, 2 ack 1.
+    let _port_lock = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_neko-cli");
+    let sp = tmp("periodic-repair-server");
+    let cp = tmp("periodic-repair-client");
+    let ck = key(bin, &cp);
+    let sk = key(bin, &sp);
+    let port_lease = periodic_test_port();
+    let port = port_lease.port();
+    port_lease.release();
+    let server = start_periodic_server_with_count(bin, port, &sp, &ck, "5", &[]);
+    let relay_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let relay_port = relay_listener.local_addr().unwrap().port();
+    let relay = spawn_frame_delay_relay(
+        relay_listener,
+        format!("127.0.0.1:{port}").parse().unwrap(),
+        2,
+        Duration::from_millis(900),
+    );
+    let out = bounded_client_output(
+        Command::new(bin).args([
+            "periodic-client",
+            "--port",
+            &relay_port.to_string(),
+            "--addr",
+            &format!("127.0.0.1:{relay_port}"),
+            "--identity",
+            cp.to_str().unwrap(),
+            "--server-key",
+            &sk,
+            "--duration",
+            "5",
+            "--count",
+            "5",
+            "--bytes",
+            "16",
+            "--interval-ms",
+            "100",
+            "--ack-timeout-ms",
+            "600",
+        ]),
+        Duration::from_secs(10),
+    );
+    let log = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!err.contains("panicked"), "{log}\n{err}");
+    assert!(
+        !err.contains("periodic Session disconnected"),
+        "{log}\n{err}"
+    );
+    assert_eq!(out.status.code(), Some(2), "{log}\n{err}");
+    assert!(
+        log.contains("periodic_interval seq=1 sent=true confirmed=false missing=true duplicate=false latency_ms=null"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains("periodic_interval seq=2 sent=true confirmed=true missing=false"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains("periodic_interval seq=5 sent=true confirmed=true missing=false"),
+        "{log}\n{err}"
+    );
+    assert!(
+        log.contains(
+            "periodic_summary transport=tcp session=7201 stream=1 attempted=5 confirmed=4 missing=1 duplicates=0 "
+        ),
+        "{log}\n{err}"
+    );
+    assert!(
+        err.contains("periodic Session completed with missing records"),
+        "{err}"
+    );
+    let (status, server_log) = finish_server(server);
+    assert!(status.success(), "status={status:?} {server_log}");
+    relay.join().unwrap();
     let _ = fs::remove_file(sp);
     let _ = fs::remove_file(cp);
 }
