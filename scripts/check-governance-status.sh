@@ -60,7 +60,7 @@ for expected in \
   'RELEASE_CANDIDATE=false' \
   'PRODUCTION_READY=false' \
   'FREEZE=false' \
-  'RELEASED=false'; do
+  'RELEASED=true'; do
   grep -F "$expected" "$status" >/dev/null || { echo "N0 governance vector mismatch: $expected"; exit 1; }
 done
 grep -F '`PRODUCTION_AUTHORIZATION` is **not** an RC prerequisite.' "$status" >/dev/null || {

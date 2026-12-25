@@ -33,7 +33,7 @@ G8 D019 保留策略与发布默认限额、G9 签名/密钥保管）
 | G2 | protocol freeze（`docs/specs/nekomusume-v1.md` + D080） | **进行中（赛希）** | 现状 `docs/specs/nekomusume-session-v0.md` 仅 provisional；`docs/status.md` `normative-spec` = provisional、`FREEZE=false`；`docs/decisions.md` 最新只到 D079（`:2037`） | 赛希写，本审查者审 | **是**（gate：「protocol freeze」/「protocol freeze」是 release 条件之一） | 内部可做 | 否 |
 | G3 | canonical vectors | **部分** | `docs/spec/canonical-vectors-v1.md` + `fixtures/canonical-vectors.v1.json`：42 向量 / 10 域，`freeze=true`，`corpus_sha256=f12030c543e37933d44246fbe3c3040d7dc570e559beb38d263fca21f2651339`，`CANONICAL_CORPUS_V1_FROZEN=true`；**corpus-scoped**：只覆盖 `neko-wire` 的 record/frame/negotiation 字节，不含 Noise 报文、密文、carrier 封包、failover/resume、不可靠数据报 API 策略、key-update 状态机（这些行 `bytes_hex:null` 且 `state_only`）；无 previous-release 互操作（无上一冻结版本） | 赛希/本审查者 | **否**——**若 v1 spec 改了任何 wire 字段则需新 corpus**（v2）；否则维持 | 内部可做 | 否 |
 | G4 | 独立安全审查 | **未做**（内部只有自我挑战） | 仓库内所有 "independent review" 都是内部自我挑战：`docs/release-security-review-packet.md` 自述「not an audit… not security approval」；`docs/reviews/independent-prod-readiness-review-01af251-20261221.md` 首页也写「本文件不构成独立安全评审」 | **外部**（第三方审计/外部专家） | **管理员裁定**——gate 文本把它列为 release 条件之一（independent security review），但**内部 reviewer 不能替代真正的外部独立安全审计**；是否把外部审计列为发版硬门槛由管理员拍板 | 外部依赖 | **是（G4）** |
-| G5 | sustained WAN（72 h soak） | **未做**（进行中，艾尔黛拉） → 72 h soak attempt 2 运行中，预计 2026-12-26 ~17:56 +08:00 完成（§5） | 现有最长 480 s：`docs/bench/evidence-gaps-20261222.md` §1.2（L3 loopback、W5 公网，480×512 B @1 s，RSS 有界但不释放）；**standing authorization 单次上限 10 min / 256 MiB**（`docs/standing-vps-lab-authorization.md` §3）→ 72 h 必须先由管理员改授权，且不得拆成连续小实验规避；gate 要求 sustained repeated WAN results | 艾尔黛拉跑；管理员放宽授权 | **是** | 授权 = 管理员；执行 = 艾尔黛拉 | 否（但依赖 G-授权） |
+| G5 | sustained WAN（72 h soak） | **未做**（进行中，艾尔黛拉） → attempt 2 中止（8 h 05 m，2026-12-24 02:00:19，原因见 §6 / PR #38 修复）；attempt 3 运行中（2026-12-24 02:40 起，预计 2026-12-27 ~02:42 完）（§6） | 现有最长 480 s：`docs/bench/evidence-gaps-20261222.md` §1.2（L3 loopback、W5 公网，480×512 B @1 s，RSS 有界但不释放）；**standing authorization 单次上限 10 min / 256 MiB**（`docs/standing-vps-lab-authorization.md` §3）→ 72 h 必须先由管理员改授权，且不得拆成连续小实验规避；gate 要求 sustained repeated WAN results | 艾尔黛拉跑；管理员放宽授权 | **是** | 授权 = 管理员；执行 = 艾尔黛拉 | 否（但依赖 G-授权） |
 | G6 | 真实 NAT（映射行为、空闲超时、映射变更后行为） | **未做**（进行中，艾尔黛拉） → 已入仓 `docs/bench/nat-20261223.md`（§5） | 已有：`a8f49fc` 一次**脚本化源端口变更**（`docs/notes/endpoint-rebind-vps-a8f49fc-20260908.md`）与 2026-12-22 的 W6，且 `docs/bench/evidence-gaps-20261222.md` §1.3 明确写 W6「不是 NAT 证据：源端口变更由客户端自己 bind 第二个本地 UDP socket 产生」；真 NAT/CGNAT 重绑 **零**（→ 2026-12-23 晚：`docs/bench/nat-20261223.md`，§5） | 艾尔黛拉测；本审查者审方案（附录 A） | **是**（gate：NAT/endpoint-change evidence across the declared release matrix） | 内部可做（rafa/feimo 已在局域网 NAT 后） | 否 |
 | G7 | HY2 对照 | **历史有，当前候选树没有** → 候选树已重跑并入仓 `docs/bench/hy2-20261223.md`（§5） | `docs/notes/hy2-fair-pair-complete-7680a40-20261001.md`：2026-10-01、HK→23.147.120.24（RTT ~213 ms）、10/10 完整对，hy2 v2.9.3 median 1100 ms / nekomusume 2150 ms（6000 B），边界写死「bounded same-workload pair on one path at one moment — not a general performance claim」；**该对是 `374a6daf` 树，早于 D078（c3018cc）、P1-2 修复与 D079** → 按 `docs/status.md` 的 evidence-at-commit 原则不能当当前候选树证据；端点 23.147.120.24 / vps-104 状态（vps-104 已过期）需管理员确认（→ 2026-12-23 晚：`docs/bench/hy2-20261223.md`，§5） | 艾尔黛拉重跑（若裁定需要）；管理员提供端点 | **是（对候选树重跑）**，是否接受「历史 pair + 声明边界」由管理员定 | 执行=内部；端点/裁定=管理员 | 否 |
 | G8 | resource / abuse limits 的发布默认值 | **部分** | 全是候选值、且散落多处：`PreauthLimits::default()` = 输入 8192 B / 4 包、响应 2048 B / 4 包（`crates/neko-crypto/src/lib.rs:1765-1773`）；D019 预认证票据 `idle 1000 ms / max_lifetime 5000 ms`（`crates/neko-crypto/src/lib.rs:1935-1961`，候选）；socks：`MAX_CONNS=16`（`crates/neko-cli/src/socks.rs:53`）、`SESSION_TOTAL_BYTES=2 GiB`（`:65`）、`IDLE_CAP=600 s`（`:69`）；端口 40080–40100、count ≤64、duration ≤30 s（`crates/neko-cli/src/main.rs:59-60`）；`NEKO_MEASUREMENT=1` 全部放宽（research-only）；`docs/status.md` RSEC-001 = `SOURCE_RETENTION_POLICY_BLOCKED`（D019 保留策略为 maintainer 安全策略决策）；adversarial-load suitability 仍 open | 管理员定策略；内部出实测表 | **是（策略决策）+ 部分（adversarial-load 未测）** | 管理员决策 + 内部可做 | **是（G8）** |
@@ -41,7 +41,7 @@ G8 D019 保留策略与发布默认限额、G9 签名/密钥保管）
 | G10 | IPv6 | **BLOCKED_ENVIRONMENT** → 一条真实 IPv6 路径已测（`docs/bench/ipv6-20261223.md`；A 方向 4/4、B 方向 environment-blocked；§5） | `docs/status.md`（IPv6 行）；无自有 IPv6 路径（→ 2026-12-23 晚：lh-120↔nekokb 一条真实 IPv6 路径，`docs/bench/ipv6-20261223.md`，§5）。gate：「independently controlled IPv4/IPv6 … across the declared release matrix」 | 管理员（提供 IPv6 端点/路径） | **是**，除非 G1 的 v1 范围显式把 IPv6 排除出 v1（那就写进 scope decision） | 外部依赖 | 否（被 G1 决定） |
 | G11 | 自然链路丢包 / 真黑洞触发的 failover | **未做** → 已测并入仓 `docs/bench/g11-natural-loss-20261223.md`（D082 修复 + `4db4177` 复测；有界、注入、n=1；§5） | `docs/bench/evidence-gaps-20261222.md` §1.3：W3/W4（公网 warm/cold 各 3 轮）故障是**服务端 seam 注入**（`--cease-udp-replies-after`、`--drop-post-auth-delivery-acks`），不是真实链路丢包/黑洞；repeated warm failover 当前线 `BLOCKED_ORCHESTRATION_CURRENT_LINE`；`docs/era4-ledger-2026-08-30.json` 里 `natural_loss: unchecked`（→ 2026-12-23 晚：`docs/bench/g11-natural-loss-20261223.md`，§5） | 艾尔黛拉（有界有损中继 / 真实低质路径） | **是**（gate：sustained repeated WAN results + natural loss） | 内部可做（`impair-proxy --upstream-bind` 已修 a5f04f8，可做双主机中继） | 否 |
 | G12 | 研究态命令在 v1 里的定位 | **未做决定**（依赖 G1） | `capabilities --json` 全清单（`crates/neko-cli/src/main.rs:124-145`）：research = `client, server, probe, periodic-server, periodic-client`；research + `NEKO_MEASUREMENT=1` = `bulk-server, bulk-client, socks-server, socks-client`；experimental = `health-observe, failover, multistream, endpoint-rebind-server, endpoint-rebind-client`；fixtures = `scheduler-fairness, key-update, lab, workload`；utility = `keygen, capabilities`；aliases = `failover-server, failover-client`（`:183`）。`socks` 是 D071 research、`NEKO_MEASUREMENT` 门控（`crates/neko-cli/src/socks.rs:938`）；`lab --scenario reliable-udp` 的 USAGE 直接写 not production；`endpoint-rebind-*` 只有脚本化源端口变更证据；`key-update` 是 fixture（synchronized periodic TCP，3/3 有界 VPS 观测，不宣称 dynamic rekey） | 管理员定 → 赛希写进 v1 spec | **是（作为 G1 的一部分）** | 管理员决策 | **是（归入 G1）** |
-| G13 | 发布物/flag 与文档状态 | **未做（最后一步）** | `docs/status.md`：`RELEASE_CANDIDATE=false`、`FREEZE=false`、`PRODUCTION_READY=false`、`RELEASED=false`；`reachability`/`production` 两行 blocked（`scripts/check-release-boundaries.sh` 强制这两行必须是 blocked）；gate 头部 `Status: blocked`；`docs/release-security-review-packet.md` 是证据索引不是批准（且引用的是 2026-09 的旧树哈希，需回填新树） | 赛希 + 本审查者 + 管理员签字 | 收尾（不是缺口本身，是「最后一脚」） | 内部 + 管理员 | 否 |
+| G13 | 发布物/flag 与文档状态 | **未做（最后一步）** → 已由 G13 收尾闭合（D084、§6：tag `v1.0`、N0 只翻 `RELEASED=true`） | `docs/status.md`：`RELEASE_CANDIDATE=false`、`FREEZE=false`、`PRODUCTION_READY=false`、`RELEASED=false`；`reachability`/`production` 两行 blocked（`scripts/check-release-boundaries.sh` 强制这两行必须是 blocked）；gate 头部 `Status: blocked`；`docs/release-security-review-packet.md` 是证据索引不是批准（且引用的是 2026-09 的旧树哈希，需回填新树） | 赛希 + 本审查者 + 管理员签字 | 收尾（不是缺口本身，是「最后一脚」） | 内部 + 管理员 | 否 |
 | G14 | 已闭合、不再是缺口（备案） | 已满足 | W7 r1 缺陷（`failover --reliable-udp` 初始乱序即死）已修：D079 + `#26`（`a52986c`）；P1-1（D078，c3018cc）/ P1-2（8567526 + 064ff6f）/ P2-1（a5f04f8）/ P2-3（a5f04f8）均闭；P2-2（socks `IDLE_CAP` 600 s）只是设计决策，留档即可 | — | 否 | — | 否 |
 
 ---
@@ -140,9 +140,9 @@ G8 D019 保留策略与发布默认限额、G9 签名/密钥保管）
 - **G1 / G12**：`docs/status.md` 的 scope decision note（maintainer 2026-12-23，写入 v1 spec §1.7–§1.9、D080 引用）仍在「proposal only」段内；是否视为 G1/G12 已裁定由管理员 / 审查者确认。
 - **G2 / G3**：D080 / D081 与 `docs/specs/nekomusume-v1.md` 已入（冻结候选）；G3 语料未变（若 v1 §7 不改 wire 字段则仍 corpus v1）。
 - **G4**：D083 记「v1 不做外部独立安全审计，deferred to post-v1，列为 not promised」——**外部审计仍是 deferred，没有变成做过**；仓库内所有 review 仍是内部自我挑战。
-- **G5**：72 h soak（`docs/standing-vps-lab-authorization.md` §9 waiver）attempt 2 运行中，预计 2026-12-26 ~17:56 +08:00 完成；**完成前不算闭环**。
+- **G5**：72 h soak（`docs/standing-vps-lab-authorization.md` §9 waiver）attempt 2 中止（8 h 05 m，2026-12-24 02:00:19；原因与修复见 §6、PR #38）；attempt 3 运行中（2026-12-24 02:40 起，预计 2026-12-27 ~02:42 完）；**完成前不算闭环**。
 - **G8**：D083 记 v1 默认 = 当前候选值（`PreauthLimits::default()` 4/4 + D082 UDP per-carrier 档案；socks 16 / 2 GiB / 600 s；端口 1024-65535 默认 UDP 40081 / TCP 40080；count ≤64、duration ≤30 s）；**D019 保留策略仍 `SOURCE_RETENTION_POLICY_BLOCKED`**（RSEC-001 未闭）。
-- **G13**：未动——四个 flag 仍 `false`，`reachability` / `production` 仍 blocked，gate 头仍 `Status: blocked`；收尾（tag / 发布物 / flag）是最后一步。
+- **G13**：未动——四个 flag 仍 `false`，`reachability` / `production` 仍 blocked，gate 头仍 `Status: blocked`；收尾（tag / 发布物 / flag）是最后一步。→ **已由 G13 收尾闭合**（§6、D084）。
 
 ## 附录 A — NAT 变更时 Nekomusume 现状：源码判据（`a52986c`）
 
@@ -192,3 +192,39 @@ G8 D019 保留策略与发布默认限额、G9 签名/密钥保管）
 - `docs/standing-vps-lab-authorization.md`（§3 边界：10 min / 256 MiB / 32 sessions）
 - `docs/decisions.md`（D078 `:1946`、D079 `:2037`）
 - 源码：`crates/neko-cli/src/main.rs`、`crates/neko-cli/src/socks.rs`、`crates/neko-crypto/src/lib.rs`、`crates/neko-cli/src/preauth.rs`
+
+---
+
+## 6. G13 收尾闭合（D084）
+
+> 只记 G13 收尾状态；不改上文原文。
+
+- **tag / 提交**：tag `v1.0` 打在 v1.0 发布声明 PR 合入 `main` 后的 merge commit T 上
+  （`SOURCE_DATE_EPOCH` = T 的 committer time；tag 不移动）。
+- **flag**：`docs/status.md` 的 N0 向量只翻 `RELEASED=true`；`RELEASE_CANDIDATE=false`、
+  `PRODUCTION_READY=false`、`FREEZE=false`、`IMPLEMENTATION_COMPLETE=true`、
+  `CANONICAL_CORPUS_V1_FROZEN=true` 不变；`reachability` / `production` 仍 `blocked`；
+  `docs/spec/m5-release-readiness-gate.md` 仍 `Status: blocked`。
+- **门禁脚本**：`scripts/check-governance-status.sh` 的 N0 期望向量 `RELEASED=true`
+  （mutation 方向在 `scripts/check-governance-status-test.sh` 同步翻转）；其余门禁未改。
+- **发布物**：从 tag 树重建的 x86_64 + aarch64（交叉编译，qemu 执行）archive、2 个
+  `*.build.json`（archive 同目录）、归档内 `SHA256SUMS`、SBOM、unsigned；GitHub Release
+  body = tag 树中的 `docs/release/v1.0-release-notes.md`。
+- **T2 证据**：tag 之后的单独提交写入 `docs/release/v1.0-build-evidence.json`
+  （`built_commit` = T、`source_date_epoch`、两 target archive/binary sha256、smoke、
+  qemu 注、SBOM sha256、unsigned）。
+- **未变**：G4（无外部审计）、D080 的 status 提议段仍是 proposal；其他缺口行照 §5。
+
+### G5 72 h soak 进程（截至本 PR）
+
+- **attempt 1**：被 `pkill` 误杀（非产品缺陷；事故记录见 `docs/bench/nat-20261223.md` 的「附带事故」段）。
+- **attempt 2**：2026-12-24 02:00:19 在 8 h 05 m 中止——client `rc=2`、`neko: periodic Session
+  disconnected; reconnect/resume unsupported`；根因是 periodic client 握手后未恢复 100 ms
+  读轮询，网络停顿（~4 s）把一条 ack 推过 `--ack-timeout-ms`（默认 1000 ms）后以
+  `Truncated` 误报断开。修复 PR #38 → `5c624c5`（回归测试
+  `periodic_session_late_ack_is_missing_not_a_disconnect`）。日志归档于实验侧（未入仓）。
+- **attempt 3**：自 2026-12-24 02:40 起跑（`5c624c5`、driver v4、`--ack-timeout-ms 10000`
+  ——既有 flag，允许 1..=10000；attempt 2 用默认 1000 ms），3 × 24 h，预计
+  2026-12-27 ~02:42 完成。
+- **结果与边界**：以 `docs/bench/soak-20261223.md` 为准（soak 完成后落表；本 PR 合入前
+  把最终结果填进 release notes 的 soak 句）。

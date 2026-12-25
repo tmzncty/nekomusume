@@ -2680,3 +2680,59 @@ G5（72 h soak 授权）一个明确裁定：**v1 以 research / alpha 姿态发
 **回滚。** 删除本条、`docs/bench/hy2-20261223.md`、`standing-vps-lab-authorization.md`
 §9（与 §5 的指针注）、`status.md` 的 D083 指针即可回到 `d1dbcaa` 的文档状态；无代码
 依赖、无行为变化。
+
+---
+
+## 2026-12-26 — D084：v1.0 发布声明（G13 收尾）
+
+**Status: Accepted（maintainer 授权委托 2026-12-23；按 D083 与 G13 收尾清单由协调会话拍板）**
+
+**这是什么。** G13 收尾把 v1.0 research/alpha 发布落成仓库事实：发布 tag 为 `v1.0`，
+打在本决定所在发布声明 PR 合入 `main` 后的 merge commit T 上（T 的 committer time
+即 `SOURCE_DATE_EPOCH`，决定两个 target 的 archive sha256；tag 不移动）。T 的
+`docs/status.md` N0 向量**只翻 `RELEASED`：`false` → `true`**；其余不变
+（`IMPLEMENTATION_COMPLETE=true`、`RELEASE_CANDIDATE=false`、
+`PRODUCTION_READY=false`、`FREEZE=false`、`CANONICAL_CORPUS_V1_FROZEN=true`），
+`reachability` / `production` 两行仍 `blocked`，`docs/spec/m5-release-readiness-gate.md`
+仍 `Status: blocked`。
+
+**发布物。** 从 tag 树（T）用 `scripts/release/build-package.sh` 重建
+`x86_64-unknown-linux-gnu` 与 `aarch64-unknown-linux-gnu`（交叉编译）两个 archive，
+随附 2 个 `*.build.json`（写在 archive 同目录，不在归档内；归档内含 `SHA256SUMS`）；
+aarch64 只在 `qemu-aarch64-static` 下执行，未在 aarch64 硬件运行；unsigned（校验和
+不是签名；签名/密钥保管/发布渠道仍归管理员）；SBOM
+`docs/release/nekomusume-0.1.0.cdx.json`。GitHub Release 的 body 是 tag 树中的
+`docs/release/v1.0-release-notes.md`，附件 2 archive + 2 build.json。tag 之后由单独
+的证据提交 T2 写入 `docs/release/v1.0-build-evidence.json`（`built_commit` = T 的 40 位
+SHA、`source_date_epoch` = T 的 `%ct`、两 target archive/binary sha256、smoke、qemu
+注、SBOM sha256、unsigned）。
+
+**72 h soak（G5）的过程。** attempt 1 被 `pkill` 误杀；attempt 2 在 8 h 05 m
+（2026-12-24 02:00:19）因 periodic client 握手后读轮询未恢复的 bug 中止（`periodic
+Session disconnected`；修复 PR #38 → `5c624c5`，回归测试
+`periodic_session_late_ack_is_missing_not_a_disconnect`）；attempt 3 自 2026-12-24 02:40
+起跑（`5c624c5`、driver v4、`--ack-timeout-ms 10000`——既有 flag；attempt 2 用默认
+1000 ms），3 × 24 h，预计 2026-12-27 ~02:42 完成。结果与边界以
+`docs/bench/soak-20261223.md` 与 `docs/reviews/release-v1-gap-list-20261223.md` §6 为准
+（DRAFT-SOAK：本决定与 release notes 在 soak 完成后填最终结果）。
+
+**边界（照 D083，未变）。** research/alpha；不是 RC、不是协议冻结、不是生产就绪、
+没有外部独立安全审计；不宣称性能优越或公开可达。**D080 的 status 提议段仍是
+proposal**——本决定不把 D080 提议落表（`docs/status.md` 的 G1/G12 proposal 段不动）。
+
+**改了什么（docs-only + 两个门禁脚本的 expected）。**
+
+- `docs/status.md`：N0 向量 `RELEASED` 一行改为声明（唯一翻的 flag）；底部新增
+  「v1.0 release declaration (G13, D084)」段；历史段中的旧向量不逐句改。
+- `scripts/check-governance-status.sh`：N0 期望向量 `RELEASED=false` → `RELEASED=true`；
+  `scripts/check-governance-status-test.sh`：对应 mutation 方向翻转。其余不动。
+- `docs/release/v1.0-release-notes.md`：填占位（提交句、soak 句）、N0 措辞改为
+  「只翻 `RELEASED=true`」、Evidence trail 补 `docs/bench/soak-20261223.md` 等。
+- `README.md` 状态句；`docs/release-security-review-packet.md` 的 flag 句；
+  `docs/spec/m5-release-readiness-gate.md` 顶部 pointer（`Status: blocked` 保持）。
+- `docs/reviews/release-v1-gap-list-20261223.md`：G13 条目注明已由 G13 收尾闭合。
+
+**证据。** `docs/release/v1.0-release-notes.md`；`docs/release/g9-evidence.json`；
+`docs/bench/soak-20261223.md`、`docs/bench/g11-natural-loss-20261223.md`、
+`docs/bench/ipv6-20261223.md`、`docs/bench/hy2-20261223.md`、
+`docs/bench/nat-20261223.md`；`docs/release/v1.0-build-evidence.json`（T2）。

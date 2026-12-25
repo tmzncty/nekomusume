@@ -10,7 +10,7 @@ This packet is an evidence index, not a self-referential commit attestation; lat
 
 ## Review boundaries
 
-- `RELEASE_CANDIDATE=false`, `PRODUCTION_READY=false`, `FREEZE=false`, and `RELEASED=false` remain unchanged.
+- As of the v1.0 release commit (G13/D084): `RELEASE_CANDIDATE=false`, `PRODUCTION_READY=false`, and `FREEZE=false` remain unchanged; `RELEASED=true` only — see `docs/status.md` and D084.
 - Bounded release item 3 and natural-loss evidence remain unchecked.
 - Existing historical artifacts remain immutable; current exact-tree evidence is indexed without rewriting them.
 - The packet indexes one bounded self-owned VPS package install/authenticated TCP+UDP smoke; this remains operator evidence, not release, production, public-reachability, or security approval.
